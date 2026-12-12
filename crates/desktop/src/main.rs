@@ -44,17 +44,10 @@ fn main() -> eframe::Result {
                 std::fs::create_dir_all(dir)?
             }
             let ctx = &cc.egui_ctx;
-            ctx.set_visuals(Visuals::light());
+            let theme_path = path.with_extension("theme");
+            let dark = std::fs::read_to_string(&theme_path).is_ok_and(|v| v.trim() == "dark");
+            apply_theme(ctx, dark);
             ctx.style_mut(|s| {
-                s.visuals.override_text_color = Some(INK);
-                s.visuals.selection.bg_fill = MINT;
-                s.visuals.hyperlink_color = TEAL;
-                s.visuals.widgets.inactive.bg_fill = BG;
-                s.visuals.widgets.inactive.weak_bg_fill = BG;
-                s.visuals.widgets.hovered.weak_bg_fill = MINT;
-                s.visuals.extreme_bg_color = Color32::from_rgb(240, 245, 242);
-                s.visuals.widgets.inactive.bg_stroke =
-                    Stroke::new(1_f32, Color32::from_rgb(198, 216, 207));
                 s.spacing.item_spacing = vec2(9., 10.);
                 s.spacing.button_padding = vec2(12., 9.);
                 s.text_styles
@@ -63,6 +56,8 @@ fn main() -> eframe::Result {
                     .insert(TextStyle::Button, FontId::proportional(16.));
             });
             Ok(Box::new(App {
+                dark,
+                theme_path,
                 client: Client::start(path.clone(), ctx.clone()),
                 create: !path.exists(),
                 state: State::default(),
@@ -99,9 +94,76 @@ struct State {
     confirmed: bool,
     #[cfg(windows)]
     devices: Option<Vec<(String, String)>>,
+    #[cfg(windows)]
+    code: String,
+    deleting: bool,
+    large: bool,
     radio: bool,
 }
+#[derive(Clone, Copy)]
+struct Palette {
+    ink: Color32,
+    muted: Color32,
+    bg: Color32,
+    surface: Color32,
+    mint: Color32,
+    accent: Color32,
+    error: Color32,
+}
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            ink: Color32::from_rgb(232, 246, 242),
+            muted: Color32::from_rgb(171, 197, 191),
+            bg: Color32::from_rgb(15, 27, 29),
+            surface: Color32::from_rgb(26, 43, 46),
+            mint: Color32::from_rgb(26, 79, 69),
+            accent: Color32::from_rgb(115, 230, 199),
+            error: Color32::from_rgb(255, 154, 144),
+        }
+    } else {
+        Palette {
+            ink: INK,
+            muted: MUTED,
+            bg: BG,
+            surface: WHITE,
+            mint: MINT,
+            accent: TEAL,
+            error: RED,
+        }
+    }
+}
+fn apply_theme(ctx: &Context, dark: bool) {
+    let p = palette(dark);
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    v.override_text_color = Some(p.ink);
+    v.selection.bg_fill = p.mint;
+    v.hyperlink_color = p.accent;
+    v.widgets.inactive.bg_fill = p.bg;
+    v.widgets.inactive.weak_bg_fill = p.bg;
+    v.widgets.hovered.weak_bg_fill = p.mint;
+    v.extreme_bg_color = if dark {
+        Color32::from_rgb(11, 23, 26)
+    } else {
+        Color32::from_rgb(240, 245, 242)
+    };
+    v.widgets.inactive.bg_stroke = Stroke::new(
+        1_f32,
+        if dark {
+            Color32::from_rgb(74, 101, 96)
+        } else {
+            Color32::from_rgb(198, 216, 207)
+        },
+    );
+    ctx.set_visuals(v);
+}
 struct App {
+    dark: bool,
+    theme_path: PathBuf,
     client: Client,
     create: bool,
     state: State,
@@ -228,6 +290,10 @@ impl App {
                     s.messages = messages;
                 }
                 Event::Added => {
+                    #[cfg(windows)]
+                    if !cfg!(test) {
+                        let _ = self.client.commands.send(Command::Devices);
+                    }
                     s.selected = s.preview.take().map(|c| c.id());
                     s.page = Page::Chat;
                     s.confirmed = false;
@@ -246,6 +312,10 @@ impl App {
                     s.selected = None;
                     s.page = Page::Chat
                 }
+                Event::Deleted => {
+                    self.create = true;
+                    self.state = State::default();
+                }
                 Event::Locked => self.state = State::default(),
                 Event::Saved => {
                     s.busy = false;
@@ -262,13 +332,16 @@ impl App {
                 }
                 #[cfg(windows)]
                 Event::Synced => {
-                    s.notice = "Обмен завершён. Это не квитанция о прочтении.".into();
+                    s.page = Page::Chat;
+                    s.code.clear();
+                    s.notice = "Обмен настроен".into();
                 }
                 Event::RadioStopped => s.radio = false,
             }
         }
     }
     fn login(&mut self, ctx: &Context) {
+        let colors = palette(self.dark);
         SidePanel::left("cover")
             .exact_width(ctx.screen_rect().width() * 0.43)
             .resizable(false)
@@ -290,7 +363,7 @@ impl App {
                 ui.label(label(tagline, 17., MINT));
             });
         CentralPanel::default()
-            .frame(Frame::new().fill(WHITE))
+            .frame(Frame::new().fill(colors.surface))
             .show(ctx, |ui| {
                 let h = if self.create {
                     if cfg!(target_os = "linux") {
@@ -310,6 +383,7 @@ impl App {
             });
     }
     fn credentials(&mut self, ui: &mut Ui, width: f32) {
+        let colors = palette(self.dark);
         ui.set_width(width);
         let s = &mut self.state;
         ui.label(
@@ -320,7 +394,7 @@ impl App {
                     "С возвращением"
                 },
                 30.,
-                INK,
+                colors.ink,
             )
             .strong(),
         );
@@ -331,7 +405,7 @@ impl App {
                 "Разблокируйте локальный профиль."
             },
             15.,
-            MUTED,
+            colors.muted,
         ));
         ui.add_space(9.);
         if self.create {
@@ -366,13 +440,13 @@ impl App {
             })
             .inner;
         if !s.notice.is_empty() {
-            ui.label(label(&s.notice, 14., RED));
+            ui.label(label(&s.notice, 14., colors.error));
         }
         if !cfg!(target_os = "linux") {
             ui.label(label(
                 "Для обмена с Android выполните сопряжение по Bluetooth в настройках Windows.",
                 14.,
-                MUTED,
+                colors.muted,
             ));
         }
         if (submit || enter) && !s.busy {
@@ -411,17 +485,18 @@ impl App {
         }
     }
     fn sidebar(&mut self, ctx: &Context) {
+        let colors = palette(self.dark);
         SidePanel::left("sidebar")
             .exact_width(290.)
             .resizable(false)
-            .frame(Frame::new().fill(WHITE).inner_margin(18))
+            .frame(Frame::new().fill(colors.surface).inner_margin(18))
             .show(ctx, |ui| {
                 let s = &mut self.state;
                 ui.horizontal(|ui| {
                     mark(ui, 36.);
-                    ui.label(label("SafeTie", 23., INK).strong());
+                    ui.label(label("SafeTie", 23., colors.ink).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Мой QR").clicked() {
+                        if ui.button("Профиль").clicked() {
                             s.page = Page::Profile;
                             s.notice.clear();
                         }
@@ -436,7 +511,14 @@ impl App {
                     s.notice.clear();
                 }
                 ui.add_space(4.);
-                ui.label(label(format!("КОНТАКТЫ    {}", s.contacts.len()), 12., MUTED).strong());
+                ui.label(
+                    label(
+                        format!("КОНТАКТЫ    {}", s.contacts.len()),
+                        12.,
+                        colors.muted,
+                    )
+                    .strong(),
+                );
                 ScrollArea::vertical()
                     .id_salt("contacts")
                     .max_height(ui.available_height() - 127.)
@@ -460,7 +542,11 @@ impl App {
                             );
                             let p = ui.painter();
                             if active || res.hovered() {
-                                p.rect_filled(rect, 10., if active { MINT } else { BG });
+                                p.rect_filled(
+                                    rect,
+                                    10.,
+                                    if active { colors.mint } else { colors.bg },
+                                );
                             }
                             let pos = rect.left_center() + vec2(26., 0.);
                             p.circle_filled(pos, 18., TEAL);
@@ -481,7 +567,7 @@ impl App {
                                 Align2::LEFT_CENTER,
                                 card.name(),
                                 FontId::proportional(17.),
-                                INK,
+                                colors.ink,
                             );
                             let preview = s
                                 .messages
@@ -494,7 +580,7 @@ impl App {
                                 Align2::LEFT_CENTER,
                                 preview.chars().take(35).collect::<String>(),
                                 FontId::proportional(14.),
-                                MUTED,
+                                colors.muted,
                             );
                             if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 s.page = Page::Chat;
@@ -510,23 +596,23 @@ impl App {
                                     "Ничего не найдено"
                                 },
                                 14.,
-                                MUTED,
+                                colors.muted,
                             ));
                         }
                     });
                 ui.separator();
                 let name = s.me.as_ref().map_or("", Card::name);
-                ui.label(label(name, 17., INK).strong());
+                ui.label(label(name, 17., colors.ink).strong());
                 ui.label(label(
                     if s.radio {
                         "Bluetooth LE · поиск рядом"
                     } else if cfg!(target_os = "linux") {
                         "Bluetooth недоступен"
                     } else {
-                        "Bluetooth · ручной обмен"
+                        "Bluetooth · автообмен"
                     },
                     14.,
-                    MUTED,
+                    colors.muted,
                 ));
                 if ui.button("Заблокировать").clicked() {
                     self.command(Command::Lock)
@@ -534,24 +620,100 @@ impl App {
             });
     }
     fn main_panel(&mut self, ui: &mut Ui) {
+        let colors = palette(self.dark);
         let s = &mut self.state;
         let Some(me) = s.me.as_ref() else { return };
+        #[cfg(windows)]
+        if let Some(devices) = s.devices.as_ref() {
+            ui.heading("Выберите телефон рядом");
+            ui.label("На Android откройте код встречи и разрешите обнаружение.");
+            let mut selected = None;
+            for (name, device) in devices {
+                if ui.button(name).clicked() {
+                    selected = Some(device.clone());
+                }
+            }
+            if devices.is_empty() {
+                ui.label("Телефоны не найдены. Проверьте Bluetooth и видимость.");
+            }
+            if ui.button("Назад").clicked() {
+                s.devices = None;
+            }
+            if let Some(d) = selected {
+                s.devices = None;
+                let id = if s.page == Page::Chat {
+                    s.selected
+                } else {
+                    None
+                };
+                let code = std::mem::take(&mut s.code);
+                self.command(Command::Exchange(id, d, code));
+            }
+            return;
+        }
         match s.page {
             Page::Profile => {
-                ui.heading("Мой QR-код");
+                ui.horizontal(|ui| {
+                    ui.heading("Профиль");
+                    ui.label("Тема");
+                    let before = self.dark;
+                    ui.selectable_value(&mut self.dark, false, "Светлая");
+                    ui.selectable_value(&mut self.dark, true, "Тёмная");
+                    if before != self.dark {
+                        apply_theme(ui.ctx(), self.dark);
+                        if std::fs::write(
+                            &self.theme_path,
+                            if self.dark { "dark" } else { "light" },
+                        )
+                        .is_err()
+                        {
+                            s.notice = "Не удалось сохранить тему".into();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(me.name());
+                    if ui.checkbox(&mut s.large, "Крупный интерфейс").changed() {
+                        ui.ctx().set_zoom_factor(if s.large { 1.15 } else { 1.0 });
+                    }
+                });
+                if s.deleting {
+                    ui.label("Ключи, контакты, переписка и очередь на этом устройстве будут удалены безвозвратно.");
+                    if ui.button("Отмена").clicked() {
+                        s.deleting = false;
+                    }
+                    if ui
+                        .button(label("Удалить навсегда", 16., colors.error))
+                        .clicked()
+                    {
+                        self.command(Command::Delete);
+                    }
+                    return;
+                }
+                let mut logout = false;
+                ui.horizontal(|ui| {
+                    logout = ui.button("Выйти из профиля").clicked();
+                    if ui.button("Удалить профиль").clicked() {
+                        s.deleting = true;
+                    }
+                });
+                if logout {
+                    self.command(Command::Lock);
+                    return;
+                }
                 ui.label(label(
                     "Покажите код собеседнику при личной встрече. Не публикуйте его.",
                     15.,
-                    MUTED,
+                    colors.muted,
                 ));
                 ui.vertical_centered(|ui| {
                     if let Some(qr) = &s.qr {
-                        let size = (ui.available_height() - 160.)
+                        let size = (ui.available_height() - 186.)
                             .min(ui.available_width())
-                            .clamp(300., 550.);
+                            .clamp(190., 480.);
                         ui.add(Image::new((qr.id(), Vec2::splat(size))));
                     }
-                    ui.label(label(me.name(), 20., INK).strong());
+                    ui.label(label(me.name(), 20., colors.ink).strong());
                     ui.monospace(fingerprint(me));
                 });
                 #[cfg(windows)]
@@ -573,10 +735,26 @@ impl App {
             }
             Page::Add => {
                 ui.heading("Добавить контакт");
-                ui.label(label("Отсканируйте карточку собеседника и сравните отпечаток с тем, что показано на его устройстве.",16.,MUTED));
+                #[cfg(windows)]
+                {
+                    ui.label(
+                        "Введите код, который собеседник показывает при личной встрече на Android.",
+                    );
+                    field(ui, &mut s.code, "Код встречи", false);
+                    if ui.button("Найти телефон рядом").clicked() {
+                        let plain = s.code.replace(" ", "").replace("-", "");
+                        if plain.len() != 24 || !plain.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            s.notice = "Введите 24 символа кода".into();
+                            return;
+                        }
+                        self.command(Command::Devices);
+                        return;
+                    }
+                }
+                ui.label(label("Отсканируйте карточку собеседника и сравните отпечаток с тем, что показано на его устройстве.",16.,colors.muted));
                 ui.add_space(18.);
                 if let Some(card) = &s.preview {
-                    ui.label(label(card.name(), 24., INK).strong());
+                    ui.label(label(card.name(), 24., colors.ink).strong());
                     ui.label("Отпечаток карточки");
                     ui.monospace(fingerprint(card));
                     ui.checkbox(&mut s.confirmed, "Имя и отпечаток совпадают");
@@ -598,13 +776,13 @@ impl App {
                 } else {
                     let (r, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 170.), Sense::hover());
-                    ui.painter().rect_filled(r, 16., WHITE);
+                    ui.painter().rect_filled(r, 16., colors.surface);
                     ui.painter().text(
                         r.center(),
                         Align2::CENTER_CENTER,
                         "Перетащите сюда PNG с QR-кодом",
                         FontId::proportional(18.),
-                        TEAL,
+                        colors.accent,
                     );
                     let mut file =
                         ui.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
@@ -637,14 +815,14 @@ impl App {
                                     "Выберите диалог"
                                 },
                                 26.,
-                                INK,
+                                colors.ink,
                             )
                             .strong(),
                         );
                         ui.label(label(
                             "Обменяйтесь QR-кодами, чтобы начать переписку.",
                             16.,
-                            MUTED,
+                            colors.muted,
                         ));
                         ui.add_space(9.);
                         if primary(ui, "Показать мой QR-код", 234.) {
@@ -654,42 +832,24 @@ impl App {
                     return;
                 };
                 let id = card.id();
-                #[cfg(windows)]
-                if let Some(devices) = s.devices.as_ref() {
-                    ui.heading("Обмен с Android");
-                    ui.label(format!("Контакт — {}. На телефоне откройте чат и нажмите «Принять». Затем выберите сопряжённое устройство.",card.name()));
-                    let mut choice = None;
-                    for (name, device) in devices {
-                        if ui.button(name).clicked() {
-                            choice = Some(device.clone());
-                        }
-                    }
-                    if devices.is_empty() {
-                        ui.label("Нет сопряжённых устройств. Добавьте телефон в настройках Bluetooth Windows.");
-                    }
-                    if ui.button("Назад").clicked() {
-                        s.devices = None;
-                    }
-                    if let Some(device) = choice {
-                        s.devices = None;
-                        self.command(Command::Exchange(id, device))
-                    }
-                    return;
-                }
                 if s.page == Page::Remove {
                     ui.heading(format!("Удалить контакт «{}»?", card.name()));
                     ui.label("Для повторного добавления потребуется QR-код. Сообщения в очереди сохранятся до истечения срока.");
                     if ui.button("Отмена").clicked() {
                         s.page = Page::Chat;
                     }
-                    if ui.button(label("Удалить контакт", 16., RED)).clicked() {
+                    if ui
+                        .button(label("Удалить контакт", 16., colors.error))
+                        .clicked()
+                    {
                         self.command(Command::Remove(id))
                     }
                     return;
                 }
                 ui.horizontal(|ui| {
-                    ui.label(label(card.name(), 24., INK).strong())
+                    ui.label(label(card.name(), 24., colors.ink).strong())
                         .on_hover_text(fingerprint(card));
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Удалить контакт").clicked() {
                             s.page = Page::Remove;
@@ -697,7 +857,7 @@ impl App {
                     });
                 });
                 #[cfg(windows)]
-                if ui.button("Обмен по Bluetooth").clicked() {
+                if ui.button("Привязать телефон по QR").clicked() {
                     self.command(Command::Devices);
                     return;
                 }
@@ -705,10 +865,10 @@ impl App {
                     if s.radio {
                         "Сквозное шифрование · срок хранения 7 дней"
                     } else {
-                        "Очередь · до 7 дней. На Android выберите «Принять»."
+                        "После знакомства обмен автоматический · хранение 7 дней"
                     },
                     14.,
-                    MUTED,
+                    colors.muted,
                 ));
                 ui.separator();
                 ScrollArea::vertical()
@@ -731,7 +891,11 @@ impl App {
                                     Frame::new()
                                         .corner_radius(14)
                                         .inner_margin(13)
-                                        .fill(if m.outgoing { MINT } else { WHITE })
+                                        .fill(if m.outgoing {
+                                            colors.mint
+                                        } else {
+                                            colors.surface
+                                        })
                                         .show(ui, |ui| {
                                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                                 ui.set_max_width(width);
@@ -749,7 +913,7 @@ impl App {
                                                         t % 60
                                                     ),
                                                     12.,
-                                                    MUTED,
+                                                    colors.muted,
                                                 ));
                                             });
                                         });
@@ -757,7 +921,7 @@ impl App {
                             );
                         }
                         if empty {
-                            ui.label(label("Здесь появятся ваши сообщения.", 16., MUTED));
+                            ui.label(label("Здесь появятся ваши сообщения.", 16., colors.muted));
                         }
                     });
                 let draft = s.drafts.entry(id).or_default();
@@ -790,6 +954,7 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let colors = palette(self.dark);
         self.receive(ctx);
         if self.state.me.is_none() {
             self.login(ctx);
@@ -797,7 +962,7 @@ impl eframe::App for App {
         }
         self.sidebar(ctx);
         CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(26))
+            .frame(Frame::new().fill(colors.bg).inner_margin(26))
             .show(ctx, |ui| {
                 if self.state.busy {
                     ui.spinner();
@@ -809,7 +974,7 @@ impl eframe::App for App {
                     ui.label(label(
                         &self.state.notice,
                         15.,
-                        if success { TEAL } else { RED },
+                        if success { colors.accent } else { colors.error },
                     ));
                 }
                 self.main_panel(ui);

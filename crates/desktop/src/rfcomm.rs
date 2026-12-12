@@ -1,8 +1,8 @@
-//! Paired Bluetooth Classic client for the Android listener.
+//! Automatic Bluetooth Classic client for the Android listener.
 use crypto::{Error, Result};
-use identity::{Card, Identity};
+use identity::Card;
 use sync::Node;
-use transport_api::{Connection, Link, PeerInfo};
+use transport_api::Link;
 use windows::{
     Devices::{
         Bluetooth::{BluetoothCacheMode, BluetoothDevice, Rfcomm::RfcommServiceId},
@@ -16,23 +16,53 @@ fn unavailable(_: windows::core::Error) -> Error {
     Error::Limit
 }
 
-pub async fn paired() -> Result<Vec<(String, String)>> {
-    let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(unavailable)?;
-    let devices = DeviceInformation::FindAllAsyncAqsFilter(&selector)
-        .map_err(unavailable)?
-        .await
-        .map_err(unavailable)?;
-    let mut out = Vec::new();
-    for i in 0..devices.Size().map_err(unavailable)? {
-        let d = devices.GetAt(i).map_err(unavailable)?;
-        out.push((
-            d.Name().map_err(unavailable)?.to_string(),
-            d.Id().map_err(unavailable)?.to_string(),
-        ));
+pub async fn nearby() -> Result<Vec<(String, String)>> {
+    use windows::Devices::Enumeration::DeviceWatcher;
+    use windows::Foundation::TypedEventHandler;
+    let list = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut watchers = vec![];
+    for paired in [true, false] {
+        let selector =
+            BluetoothDevice::GetDeviceSelectorFromPairingState(paired).map_err(unavailable)?;
+        let w = DeviceInformation::CreateWatcherAqsFilter(&selector).map_err(unavailable)?;
+        let devices = list.clone();
+        let token = w
+            .Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
+                move |_, d| {
+                    if let Some(d) = d.as_ref()
+                        && let Ok(mut map) = devices.lock()
+                    {
+                        map.insert(d.Id()?.to_string(), d.Name()?.to_string());
+                    }
+                    Ok(())
+                },
+            ))
+            .map_err(unavailable)?;
+        w.Start().map_err(unavailable)?;
+        watchers.push((w, token));
     }
-    Ok(out)
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    for (w, t) in watchers {
+        let _ = w.Stop();
+        let _ = w.RemoveAdded(t);
+    }
+    let devices = list.lock().map_err(|_| Error::Limit)?;
+    Ok(devices
+        .iter()
+        .map(|(id, name)| {
+            (
+                if name.is_empty() {
+                    id.clone()
+                } else {
+                    name.clone()
+                },
+                id.clone(),
+            )
+        })
+        .collect())
 }
 struct Channel {
+    address: String,
     socket: StreamSocket,
     reader: DataReader,
     writer: DataWriter,
@@ -72,7 +102,11 @@ impl Link for Channel {
     }
 }
 async fn connect(device_id: &str, uuid: [u8; 16]) -> windows::core::Result<Channel> {
-    let device = BluetoothDevice::FromIdAsync(&HSTRING::from(device_id))?.await?;
+    let device = if let Ok(mac) = device_id.parse::<u64>() {
+        BluetoothDevice::FromBluetoothAddressAsync(mac)?.await?
+    } else {
+        BluetoothDevice::FromIdAsync(&HSTRING::from(device_id))?.await?
+    };
     let service = RfcommServiceId::FromUuid(GUID::from_u128(u128::from_be_bytes(uuid)))?;
     let found = device
         .GetRfcommServicesForIdWithCacheModeAsync(&service, BluetoothCacheMode::Uncached)?
@@ -83,26 +117,47 @@ async fn connect(device_id: &str, uuid: [u8; 16]) -> windows::core::Result<Chann
         .ConnectWithProtectionLevelAsync(
             &remote.ConnectionHostName()?,
             &remote.ConnectionServiceName()?,
-            SocketProtectionLevel::BluetoothEncryptionWithAuthentication,
+            SocketProtectionLevel::PlainSocket,
         )?
         .await?;
     let reader = DataReader::CreateDataReader(&socket.InputStream()?)?;
     let writer = DataWriter::CreateDataWriter(&socket.OutputStream()?)?;
     Ok(Channel {
+        address: device.BluetoothAddress()?.to_string(),
         socket,
         reader,
         writer,
     })
 }
-pub async fn exchange(me: &Identity, node: &Node, card: &Card, device: &str) -> Result<()> {
-    let uuid = protocol_btp::rfcomm_uuid(me.card(), card)?;
-    let channel = connect(device, uuid).await.map_err(unavailable)?;
-    let connection = Connection {
-        peer: PeerInfo(card.address()),
-        link: Box::new(channel),
-    };
-    let mut session = protocol_btp::Session::establish(connection, me, card, true).await?;
-    node.sync(&mut session, true).await
+pub async fn exchange(
+    node: &Node,
+    card: Option<Card>,
+    device: &str,
+    invite: Option<String>,
+) -> Result<()> {
+    let channel = connect(device, sync::meeting::SERVICE.to_be_bytes())
+        .await
+        .map_err(unavailable)?;
+    let address = channel.address.clone();
+    sync::meeting::exchange(node, Box::new(channel), true, card, invite, &address).await?;
+    Ok(())
 }
-
+pub async fn auto(node: Node, v: storage::Vault) {
+    use identity::ContactStore;
+    use tokio::time::{Duration, sleep, timeout};
+    loop {
+        if let Ok(contacts) = v.contacts().await {
+            for card in contacts {
+                if let Ok(Some(addr)) = v.route(card.id()).await {
+                    let _ = timeout(
+                        Duration::from_secs(30),
+                        exchange(&node, Some(card), &addr, None),
+                    )
+                    .await;
+                }
+            }
+        }
+        sleep(Duration::from_secs(6)).await;
+    }
+}
 use windows_future::IAsyncOperation;

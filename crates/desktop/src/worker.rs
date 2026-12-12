@@ -17,7 +17,8 @@ pub enum Command {
     #[cfg(windows)]
     Devices,
     #[cfg(windows)]
-    Exchange(Id, String),
+    Exchange(Option<Id>, String, String),
+    Delete,
     Lock,
 }
 pub enum Event {
@@ -28,6 +29,7 @@ pub enum Event {
     Removed(Id),
     Saved,
     Locked,
+    Deleted,
     Error(&'static str),
     Added,
     #[cfg(windows)]
@@ -43,8 +45,7 @@ pub struct Client {
 struct Account {
     vault: Vault,
     node: Node,
-    #[cfg(windows)]
-    me: identity::Identity,
+
     card: Card,
     radio: Option<tokio::task::JoinHandle<()>>,
 }
@@ -74,7 +75,7 @@ impl Client {
                 let cmd = match rx.recv_timeout(Duration::from_secs(3)) {
                     Ok(c) => Some(c),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(_) if account.is_some() && cfg!(target_os = "linux") => None,
+                    Err(_) if account.is_some() => None,
                     Err(_) => continue,
                 };
                 let refresh_only = cmd.is_none();
@@ -84,7 +85,7 @@ impl Client {
                     }
                     #[cfg(windows)]
                     Some(Command::Devices | Command::Exchange(..)) => {
-                        "Обмен не удался. Проверьте сопряжение и включите приём в SafeTie на телефоне."
+                        "Обмен не удался. Откройте код встречи на телефоне и разрешите обнаружение."
                     }
                     Some(Command::Scan(_)) => {
                         "QR-код не распознан. Нужен PNG с одной карточкой контакта."
@@ -121,24 +122,40 @@ impl Client {
                             } else {
                                 None
                             };
+                            #[cfg(windows)]
+                            let radio = if cfg!(test) {
+                                radio
+                            } else {
+                                Some(tokio::spawn(crate::rfcomm::auto(
+                                    node.clone(),
+                                    vault.clone(),
+                                )))
+                            };
                             emit(Event::Open(Box::new(card.clone()), qr));
                             account = Some(Account {
                                 vault,
                                 node,
-                                #[cfg(windows)]
-                                me,
+
                                 card,
                                 radio,
                             });
                         }
-                        Some(Command::Lock) => {
+                        Some(mode @ (Command::Lock | Command::Delete)) => {
                             if let Some(task) = account.as_mut().and_then(|a| a.radio.take()) {
                                 task.abort();
                                 let _ = task.await;
                             }
                             account = None;
                             previous.clear();
-                            emit(Event::Locked);
+                            if matches!(mode, Command::Delete) {
+                                if std::fs::remove_file(&path).is_err() {
+                                    emit(Event::Locked);
+                                    return Err(Error::Storage);
+                                }
+                                emit(Event::Deleted);
+                            } else {
+                                emit(Event::Locked);
+                            }
                             return Ok(());
                         }
                         other => {
@@ -148,7 +165,7 @@ impl Client {
                                 Some(Command::Devices) => {
                                     let list = tokio::time::timeout(
                                         Duration::from_secs(10),
-                                        crate::rfcomm::paired(),
+                                        crate::rfcomm::nearby(),
                                     )
                                     .await
                                     .map_err(|_| Error::Limit)??;
@@ -156,11 +173,25 @@ impl Client {
                                     return Ok(());
                                 }
                                 #[cfg(windows)]
-                                Some(Command::Exchange(id, device)) => {
-                                    let card = a.vault.find(id).await?.ok_or(Error::Invalid)?;
+                                Some(Command::Exchange(id, device, code)) => {
+                                    let card = if let Some(id) = id {
+                                        Some(a.vault.find(id).await?.ok_or(Error::Invalid)?)
+                                    } else {
+                                        None
+                                    };
+                                    let secret = if let Some(c) = &card {
+                                        sync::meeting::qr_code(c)?
+                                    } else {
+                                        code
+                                    };
                                     tokio::time::timeout(
                                         Duration::from_secs(30),
-                                        crate::rfcomm::exchange(&a.me, &a.node, &card, &device),
+                                        crate::rfcomm::exchange(
+                                            &a.node,
+                                            card,
+                                            &device,
+                                            Some(secret),
+                                        ),
                                     )
                                     .await
                                     .map_err(|_| Error::Limit)??;
