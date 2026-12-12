@@ -1,0 +1,7 @@
+/target
+*.db*
+*.png
+*.key
+*.redb
+/dist/
+/SafeTie-Android/

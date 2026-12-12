@@ -1,0 +1,271 @@
+//! Serial command processor. No database or cryptography on the render thread.
+use crypto::{Error, Result};
+use eframe::egui;
+use identity::{Card, ContactStore, Id};
+use std::{path::PathBuf, sync::mpsc, time::Duration};
+use storage::{Message, Vault};
+use sync::Node;
+use zeroize::Zeroizing;
+
+pub enum Command {
+    Unlock(Zeroizing<String>, Option<(String, [u8; 6])>),
+    Scan(PathBuf),
+    Add(Box<Card>),
+    Remove(Id),
+    Send(Id, String),
+    Export(PathBuf),
+    #[cfg(windows)]
+    Devices,
+    #[cfg(windows)]
+    Exchange(Id, String),
+    Lock,
+}
+pub enum Event {
+    Open(Box<Card>, egui::ColorImage),
+    Preview(Box<Card>),
+    Snapshot(Vec<Card>, Vec<Message>),
+    Sent(Id),
+    Removed(Id),
+    Saved,
+    Locked,
+    Error(&'static str),
+    Added,
+    #[cfg(windows)]
+    Paired(Vec<(String, String)>),
+    #[cfg(windows)]
+    Synced,
+    RadioStopped,
+}
+pub struct Client {
+    pub commands: mpsc::Sender<Command>,
+    pub events: mpsc::Receiver<Event>,
+}
+struct Account {
+    vault: Vault,
+    node: Node,
+    #[cfg(windows)]
+    me: identity::Identity,
+    card: Card,
+    radio: Option<tokio::task::JoinHandle<()>>,
+}
+impl Drop for Account {
+    fn drop(&mut self) {
+        if let Some(task) = self.radio.take() {
+            task.abort()
+        }
+    }
+}
+impl Client {
+    pub fn start(path: PathBuf, ctx: egui::Context) -> Self {
+        let (commands, rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            let emit = |event| {
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            };
+            let Ok(rt) = tokio::runtime::Runtime::new() else {
+                emit(Event::Error("Не удалось запустить фоновую службу"));
+                return;
+            };
+            let mut account: Option<Account> = None;
+            let mut previous = Vec::new();
+            loop {
+                let cmd = match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(c) => Some(c),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(_) if account.is_some() && cfg!(target_os = "linux") => None,
+                    Err(_) => continue,
+                };
+                let refresh_only = cmd.is_none();
+                let operation = match &cmd {
+                    Some(Command::Unlock(..)) => {
+                        "Проверьте пароль и убедитесь, что профиль не открыт в другом процессе."
+                    }
+                    #[cfg(windows)]
+                    Some(Command::Devices | Command::Exchange(..)) => {
+                        "Обмен не удался. Проверьте сопряжение и включите приём в SafeTie на телефоне."
+                    }
+                    Some(Command::Scan(_)) => {
+                        "QR-код не распознан. Нужен PNG с одной карточкой контакта."
+                    }
+                    Some(Command::Add(_)) => {
+                        "Не удалось добавить контакт. Проверьте адрес и список контактов."
+                    }
+                    Some(Command::Send(..)) => {
+                        "Не удалось поставить сообщение в очередь. Проверьте размер и свободное место."
+                    }
+                    _ => "Операция не выполнена. Проверьте доступ к файлу.",
+                };
+                let result: Result<()> = rt.block_on(async {
+                    match cmd {
+                        Some(Command::Unlock(pass, init)) => {
+                            let vault = Vault::unlock(path.clone(), pass).await?;
+                            let me = vault.identity(init).await?;
+                            let card = me.card().clone();
+                            let node = Node::new(vault.clone(), me.clone());
+                            let image = card.qr_image()?;
+                            let qr = egui::ColorImage::from_gray(
+                                [image.width() as usize, image.height() as usize],
+                                image.as_raw(),
+                            );
+                            let radio = if cfg!(all(target_os = "linux", not(test))) {
+                                let (v, n, t, c) =
+                                    (vault.clone(), node.clone(), tx.clone(), ctx.clone());
+                                let me = me.clone();
+                                Some(tokio::spawn(async move {
+                                    let _ = daemon::run(v, me, n).await;
+                                    let _ = t.send(Event::RadioStopped);
+                                    c.request_repaint();
+                                }))
+                            } else {
+                                None
+                            };
+                            emit(Event::Open(Box::new(card.clone()), qr));
+                            account = Some(Account {
+                                vault,
+                                node,
+                                #[cfg(windows)]
+                                me,
+                                card,
+                                radio,
+                            });
+                        }
+                        Some(Command::Lock) => {
+                            if let Some(task) = account.as_mut().and_then(|a| a.radio.take()) {
+                                task.abort();
+                                let _ = task.await;
+                            }
+                            account = None;
+                            previous.clear();
+                            emit(Event::Locked);
+                            return Ok(());
+                        }
+                        other => {
+                            let a = account.as_ref().ok_or(Error::Invalid)?;
+                            match other {
+                                #[cfg(windows)]
+                                Some(Command::Devices) => {
+                                    let list = tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        crate::rfcomm::paired(),
+                                    )
+                                    .await
+                                    .map_err(|_| Error::Limit)??;
+                                    emit(Event::Paired(list));
+                                    return Ok(());
+                                }
+                                #[cfg(windows)]
+                                Some(Command::Exchange(id, device)) => {
+                                    let card = a.vault.find(id).await?.ok_or(Error::Invalid)?;
+                                    tokio::time::timeout(
+                                        Duration::from_secs(30),
+                                        crate::rfcomm::exchange(&a.me, &a.node, &card, &device),
+                                    )
+                                    .await
+                                    .map_err(|_| Error::Limit)??;
+                                    emit(Event::Synced);
+                                }
+                                Some(Command::Add(c)) => {
+                                    if c.id() == a.card.id() || c.address() == a.card.address() {
+                                        return Err(Error::Invalid);
+                                    }
+                                    let digest = c.digest()?;
+                                    a.vault.add(*c, digest).await?;
+                                    emit(Event::Added);
+                                }
+                                Some(Command::Scan(p)) => {
+                                    emit(Event::Preview(Box::new(Card::scan(&p)?)));
+                                    return Ok(());
+                                }
+                                Some(Command::Export(p)) => {
+                                    a.card.render(&p)?;
+                                    emit(Event::Saved);
+                                    return Ok(());
+                                }
+                                Some(Command::Remove(id)) => {
+                                    a.vault.remove(id).await?;
+                                    emit(Event::Removed(id));
+                                }
+                                Some(Command::Send(id, text)) => {
+                                    a.node.send(id, text).await?;
+                                    emit(Event::Sent(id));
+                                }
+                                None => {}
+                                _ => return Err(Error::Invalid),
+                            }
+                        }
+                    }
+                    let a = account.as_ref().ok_or(Error::Invalid)?;
+                    let messages = a.node.history().await?;
+                    let stamp: Vec<_> = messages.iter().map(|m| (m.peer, m.timestamp)).collect();
+                    if !refresh_only || stamp != previous {
+                        previous = stamp;
+                        emit(Event::Snapshot(a.vault.contacts().await?, messages));
+                    }
+                    Ok(())
+                });
+                if result.is_err() {
+                    emit(Event::Error(operation))
+                }
+            }
+        });
+        Self { commands, events }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn desktop_roundtrip() {
+        let base = std::env::temp_dir().join(format!(
+            "ryadom-{:x}",
+            u64::from_le_bytes(crypto::random().unwrap())
+        ));
+        let path = base.with_extension("redb");
+        let qr = base.with_extension("png");
+        let b = identity::Identity::restore([9; 32].into(), "Боб".into(), [9; 6]).unwrap();
+        b.card().render(&qr).unwrap();
+        let client = Client::start(path.clone(), egui::Context::default());
+        let send = |cmd| client.commands.send(cmd).unwrap();
+        let next = || loop {
+            let e = client.events.recv_timeout(Duration::from_secs(30)).unwrap();
+            if !matches!(e, Event::RadioStopped) {
+                break e;
+            }
+        };
+        let pass = || Zeroizing::new("temporary-test-phrase".into());
+        send(Command::Unlock(pass(), Some(("Анна".into(), [1; 6]))));
+        assert!(matches!(next(), Event::Open(..)));
+        assert!(matches!(next(), Event::Snapshot(..)));
+        send(Command::Scan(qr.clone()));
+        let Event::Preview(c) = next() else {
+            panic!("QR")
+        };
+        assert!(c.as_ref() == b.card());
+        send(Command::Add(c));
+        assert!(matches!(next(), Event::Added));
+        assert!(matches!(next(),Event::Snapshot(v,_) if v.len()==1));
+        send(Command::Send(b.card().id(), "secret-outgoing".into()));
+        assert!(matches!(next(), Event::Sent(_)));
+        assert!(matches!(next(),Event::Snapshot(_,m) if m.len()==1));
+        send(Command::Lock);
+        assert!(matches!(next(), Event::Locked));
+        send(Command::Unlock(pass(), None));
+        assert!(matches!(next(), Event::Open(..)));
+        assert!(
+            matches!(next(),Event::Snapshot(_,m) if m.len()==1 && m[0].outgoing && m[0].text=="secret-outgoing")
+        );
+        send(Command::Lock);
+        assert!(matches!(next(), Event::Locked));
+        assert!(
+            !std::fs::read(&path)
+                .unwrap()
+                .windows(15)
+                .any(|s| s == b"secret-outgoing")
+        );
+        std::fs::remove_file(qr).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "transport-bluetooth"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(target_os="linux")'.dependencies]
+transport-api.workspace = true
+crypto.workspace = true
+async-trait.workspace = true
+bluer = { version = "0.17", features = ["bluetoothd", "l2cap"] }
+futures = "0.3"
