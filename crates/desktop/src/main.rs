@@ -45,8 +45,10 @@ fn main() -> eframe::Result {
             }
             let ctx = &cc.egui_ctx;
             let theme_path = path.with_extension("theme");
-            let dark = std::fs::read_to_string(&theme_path).is_ok_and(|v| v.trim() == "dark");
-            apply_theme(ctx, dark);
+            let saved_theme = std::fs::read_to_string(&theme_path).unwrap_or_default();
+            let dark = saved_theme.trim().starts_with("dark");
+            let accent_blue = saved_theme.trim().ends_with("blue");
+            apply_theme(ctx, dark, accent_blue);
             ctx.style_mut(|s| {
                 s.spacing.item_spacing = vec2(9., 10.);
                 s.spacing.button_padding = vec2(12., 9.);
@@ -57,6 +59,7 @@ fn main() -> eframe::Result {
             });
             Ok(Box::new(App {
                 dark,
+                accent_blue,
                 theme_path,
                 client: Client::start(path.clone(), ctx.clone()),
                 create: !path.exists(),
@@ -110,15 +113,23 @@ struct Palette {
     accent: Color32,
     error: Color32,
 }
-fn palette(dark: bool) -> Palette {
+fn palette(dark: bool, accent_blue: bool) -> Palette {
     if dark {
         Palette {
             ink: Color32::from_rgb(232, 246, 242),
             muted: Color32::from_rgb(171, 197, 191),
             bg: Color32::from_rgb(15, 27, 29),
             surface: Color32::from_rgb(26, 43, 46),
-            mint: Color32::from_rgb(26, 79, 69),
-            accent: Color32::from_rgb(115, 230, 199),
+            mint: if accent_blue {
+                Color32::from_rgb(43, 62, 95)
+            } else {
+                Color32::from_rgb(26, 79, 69)
+            },
+            accent: if accent_blue {
+                Color32::from_rgb(161, 193, 255)
+            } else {
+                Color32::from_rgb(115, 230, 199)
+            },
             error: Color32::from_rgb(255, 154, 144),
         }
     } else {
@@ -127,14 +138,22 @@ fn palette(dark: bool) -> Palette {
             muted: MUTED,
             bg: BG,
             surface: WHITE,
-            mint: MINT,
-            accent: TEAL,
+            mint: if accent_blue {
+                Color32::from_rgb(220, 233, 255)
+            } else {
+                MINT
+            },
+            accent: if accent_blue {
+                Color32::from_rgb(40, 86, 173)
+            } else {
+                TEAL
+            },
             error: RED,
         }
     }
 }
-fn apply_theme(ctx: &Context, dark: bool) {
-    let p = palette(dark);
+fn apply_theme(ctx: &Context, dark: bool, accent_blue: bool) {
+    let p = palette(dark, accent_blue);
     let mut v = if dark {
         Visuals::dark()
     } else {
@@ -163,6 +182,7 @@ fn apply_theme(ctx: &Context, dark: bool) {
 }
 struct App {
     dark: bool,
+    accent_blue: bool,
     theme_path: PathBuf,
     client: Client,
     create: bool,
@@ -171,11 +191,11 @@ struct App {
 fn label(t: impl Into<String>, size: f32, c: Color32) -> RichText {
     RichText::new(t).size(size).color(c)
 }
-fn primary(ui: &mut Ui, name: &str, width: f32) -> bool {
+fn primary(ui: &mut Ui, name: &str, width: f32, accent: Color32) -> bool {
     ui.add_sized(
         [width, 44.],
         Button::new(label(name, 16., WHITE).strong())
-            .fill(TEAL)
+            .fill(accent)
             .corner_radius(10),
     )
     .clicked()
@@ -341,7 +361,7 @@ impl App {
         }
     }
     fn login(&mut self, ctx: &Context) {
-        let colors = palette(self.dark);
+        let colors = palette(self.dark, self.accent_blue);
         SidePanel::left("cover")
             .exact_width(ctx.screen_rect().width() * 0.43)
             .resizable(false)
@@ -383,7 +403,7 @@ impl App {
             });
     }
     fn credentials(&mut self, ui: &mut Ui, width: f32) {
-        let colors = palette(self.dark);
+        let colors = palette(self.dark, self.accent_blue);
         ui.set_width(width);
         let s = &mut self.state;
         ui.label(
@@ -436,6 +456,7 @@ impl App {
                         "Войти"
                     },
                     width,
+                    colors.accent,
                 )
             })
             .inner;
@@ -485,7 +506,7 @@ impl App {
         }
     }
     fn sidebar(&mut self, ctx: &Context) {
-        let colors = palette(self.dark);
+        let colors = palette(self.dark, self.accent_blue);
         SidePanel::left("sidebar")
             .exact_width(290.)
             .resizable(false)
@@ -504,7 +525,12 @@ impl App {
                 });
                 ui.add_space(8.);
                 field(ui, &mut s.filter, "Поиск контактов", false);
-                if primary(ui, "+   Добавить контакт", ui.available_width()) {
+                if primary(
+                    ui,
+                    "+   Добавить контакт",
+                    ui.available_width(),
+                    colors.accent,
+                ) {
                     s.page = Page::Add;
                     s.preview = None;
                     s.confirmed = false;
@@ -620,7 +646,7 @@ impl App {
             });
     }
     fn main_panel(&mut self, ui: &mut Ui) {
-        let colors = palette(self.dark);
+        let colors = palette(self.dark, self.accent_blue);
         let s = &mut self.state;
         let Some(me) = s.me.as_ref() else { return };
         #[cfg(windows)]
@@ -653,84 +679,108 @@ impl App {
         }
         match s.page {
             Page::Profile => {
-                ui.horizontal(|ui| {
+                let mut pending_command = None;
+                ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Профиль");
-                    ui.label("Тема");
-                    let before = self.dark;
-                    ui.selectable_value(&mut self.dark, false, "Светлая");
-                    ui.selectable_value(&mut self.dark, true, "Тёмная");
-                    if before != self.dark {
-                        apply_theme(ui.ctx(), self.dark);
-                        if std::fs::write(
-                            &self.theme_path,
-                            if self.dark { "dark" } else { "light" },
-                        )
-                        .is_err()
+                    ui.add_space(8.);
+                    Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(label("Ваше имя", 14., colors.muted));
+                        ui.label(label(me.name(), 24., colors.ink).strong());
+                        if ui.checkbox(&mut s.large, "Крупный интерфейс").changed() {
+                            ui.ctx().set_zoom_factor(if s.large { 1.15 } else { 1.0 });
+                        }
+                    });
+                    ui.add_space(8.);
+                    Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(label("Оформление", 18., colors.ink).strong());
+                        ui.add_space(4.);
+                        ui.label(label("Тема", 14., colors.muted));
+                        let before_dark = self.dark;
+                        let accent_blue_before = self.accent_blue;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.dark, false, "Светлая");
+                            ui.selectable_value(&mut self.dark, true, "Тёмная");
+                        });
+                        ui.add_space(4.);
+                        ui.label(label("Акцент", 14., colors.muted));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.accent_blue, false, "Мятный");
+                            ui.selectable_value(&mut self.accent_blue, true, "Синий");
+                        });
+                        if before_dark != self.dark || self.accent_blue != accent_blue_before {
+                            apply_theme(ui.ctx(), self.dark, self.accent_blue);
+                            let scheme = format!(
+                                "{}:{}",
+                                if self.dark { "dark" } else { "light" },
+                                if self.accent_blue { "blue" } else { "mint" }
+                            );
+                            if std::fs::write(&self.theme_path, scheme).is_err() {
+                                s.notice = "Не удалось сохранить оформление".into();
+                            }
+                        }
+                    });
+                    if s.deleting {
+                        ui.label("Ключи, контакты, переписка и очередь на этом устройстве будут удалены безвозвратно.");
+                        if ui.button("Отмена").clicked() {
+                            s.deleting = false;
+                        }
+                        if ui
+                            .button(label("Удалить навсегда", 16., colors.error))
+                            .clicked()
                         {
-                            s.notice = "Не удалось сохранить тему".into();
+                            pending_command = Some(Command::Delete);
+                        }
+                        return;
+                    }
+                    let mut logout = false;
+                    ui.horizontal_wrapped(|ui| {
+                        logout = ui.button("Выйти из профиля").clicked();
+                        if ui.button("Удалить профиль").clicked() {
+                            s.deleting = true;
+                        }
+                    });
+                    if logout {
+                        pending_command = Some(Command::Lock);
+                        return;
+                    }
+                    ui.label(label(
+                        "Покажите код собеседнику при личной встрече. Не публикуйте его.",
+                        15.,
+                        colors.muted,
+                    ));
+                    ui.vertical_centered(|ui| {
+                        if let Some(qr) = &s.qr {
+                            let size = (ui.available_height() - 186.)
+                                .min(ui.available_width())
+                                .clamp(190., 480.);
+                            ui.add(Image::new((qr.id(), Vec2::splat(size))));
+                        }
+                        ui.monospace(fingerprint(me));
+                    });
+                    #[cfg(windows)]
+                    if ui.button("Сохранить PNG").clicked()
+                        && let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("contact.png")
+                            .save_file()
+                    {
+                        pending_command = Some(Command::Export(p))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        field(ui, &mut s.path, "Путь для сохранения PNG", false);
+                        if ui.button("Сохранить PNG").clicked() && !s.path.is_empty() {
+                            let path = s.path.clone();
+                            pending_command = Some(Command::Export(path.into()))
                         }
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(me.name());
-                    if ui.checkbox(&mut s.large, "Крупный интерфейс").changed() {
-                        ui.ctx().set_zoom_factor(if s.large { 1.15 } else { 1.0 });
+                    if !s.notice.is_empty() {
+                        ui.label(label(&s.notice, 14., colors.error));
                     }
                 });
-                if s.deleting {
-                    ui.label("Ключи, контакты, переписка и очередь на этом устройстве будут удалены безвозвратно.");
-                    if ui.button("Отмена").clicked() {
-                        s.deleting = false;
-                    }
-                    if ui
-                        .button(label("Удалить навсегда", 16., colors.error))
-                        .clicked()
-                    {
-                        self.command(Command::Delete);
-                    }
-                    return;
-                }
-                let mut logout = false;
-                ui.horizontal(|ui| {
-                    logout = ui.button("Выйти из профиля").clicked();
-                    if ui.button("Удалить профиль").clicked() {
-                        s.deleting = true;
-                    }
-                });
-                if logout {
-                    self.command(Command::Lock);
-                    return;
-                }
-                ui.label(label(
-                    "Покажите код собеседнику при личной встрече. Не публикуйте его.",
-                    15.,
-                    colors.muted,
-                ));
-                ui.vertical_centered(|ui| {
-                    if let Some(qr) = &s.qr {
-                        let size = (ui.available_height() - 186.)
-                            .min(ui.available_width())
-                            .clamp(190., 480.);
-                        ui.add(Image::new((qr.id(), Vec2::splat(size))));
-                    }
-                    ui.label(label(me.name(), 20., colors.ink).strong());
-                    ui.monospace(fingerprint(me));
-                });
-                #[cfg(windows)]
-                if ui.button("Сохранить PNG").clicked()
-                    && let Some(p) = rfd::FileDialog::new()
-                        .set_file_name("contact.png")
-                        .save_file()
-                {
-                    self.command(Command::Export(p))
-                }
-                #[cfg(not(windows))]
-                {
-                    field(ui, &mut s.path, "Путь для сохранения PNG", false);
-                    if ui.button("Сохранить PNG").clicked() && !s.path.is_empty() {
-                        let path = s.path.clone();
-                        self.command(Command::Export(path.into()))
-                    }
+                if let Some(command) = pending_command {
+                    self.command(command);
                 }
             }
             Page::Add => {
@@ -759,7 +809,9 @@ impl App {
                     ui.monospace(fingerprint(card));
                     ui.checkbox(&mut s.confirmed, "Имя и отпечаток совпадают");
                     let cmd = if ui
-                        .add_enabled_ui(s.confirmed, |ui| primary(ui, "Подтвердить контакт", 230.))
+                        .add_enabled_ui(s.confirmed, |ui| {
+                            primary(ui, "Подтвердить контакт", 230., colors.accent)
+                        })
                         .inner
                     {
                         Some(Command::Add(Box::new(card.clone())))
@@ -793,7 +845,8 @@ impl App {
                             .pick_file();
                     }
                     field(ui, &mut s.path, "Или укажите путь к PNG", false);
-                    if primary(ui, "Прочитать код", 185.) && !s.path.is_empty() {
+                    if primary(ui, "Прочитать код", 185., colors.accent) && !s.path.is_empty()
+                    {
                         file = Some(s.path.trim_matches('"').into())
                     }
                     if let Some(p) = file {
@@ -825,7 +878,7 @@ impl App {
                             colors.muted,
                         ));
                         ui.add_space(9.);
-                        if primary(ui, "Показать мой QR-код", 234.) {
+                        if primary(ui, "Показать мой QR-код", 234., colors.accent) {
                             s.page = Page::Profile;
                         }
                     });
@@ -935,7 +988,7 @@ impl App {
                             .margin(Margin::symmetric(12, 13)),
                     );
                     send = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    send |= primary(ui, "Отправить", 120.);
+                    send |= primary(ui, "Отправить", 120., colors.accent);
                     if send {
                         r.request_focus();
                     }
@@ -954,7 +1007,7 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        let colors = palette(self.dark);
+        let colors = palette(self.dark, self.accent_blue);
         self.receive(ctx);
         if self.state.me.is_none() {
             self.login(ctx);
