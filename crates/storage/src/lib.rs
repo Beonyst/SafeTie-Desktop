@@ -276,6 +276,30 @@ impl Vault {
         })
         .await
     }
+    /// Queue every part for every recipient or roll back the whole send.
+    pub async fn enqueue(&self, batch: Vec<(Vec<u8>, Message)>) -> Result<()> {
+        self.write(move |tx, key| {
+            let mut chunks = db(tx.open_table(CHUNKS))?;
+            let mut history = db(tx.open_table(HISTORY))?;
+            if db(chunks.len())? + batch.len() as u64 > 1024 {
+                return Err(Error::Limit);
+            }
+            let ck = derive(&key[..], b"chunks")?;
+            let hk = derive(&key[..], b"history")?;
+            for (raw, m) in batch {
+                if raw.len() > 8000 || !m.outgoing {
+                    return Err(Error::Invalid);
+                }
+                let idx = derive(&key[..], &crypto::hash(&raw))?;
+                let data = seal(&ck, &idx[..], &raw)?;
+                let row = seal(&hk, &idx[..], &encode(&(&m, m.delivery))?)?;
+                db(chunks.insert(&idx[..], data.as_slice()))?;
+                db(history.insert(&idx[..], row.as_slice()))?;
+            }
+            Ok(())
+        })
+        .await
+    }
     /// Read verified ciphertext inventory.
     pub async fn chunks(&self) -> Result<Vec<Vec<u8>>> {
         self.rows(CHUNKS, b"chunks", |b| Ok(b.to_vec())).await

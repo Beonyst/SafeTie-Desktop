@@ -3,8 +3,9 @@ use crypto::{Error, Result};
 use eframe::egui;
 use identity::{Card, ContactStore, Id};
 use std::{path::PathBuf, sync::mpsc, time::Duration};
-use storage::{Message, Vault};
+use storage::Vault;
 use sync::Node;
+use sync::chat::Timeline;
 use zeroize::Zeroizing;
 
 pub enum Command {
@@ -13,6 +14,9 @@ pub enum Command {
     Add(Box<Card>),
     Remove(Id),
     Send(Id, String),
+    Group(String, Vec<Id>),
+    File(Id, PathBuf),
+    SaveFile(PathBuf, Vec<u8>),
     Export(PathBuf),
     #[cfg(windows)]
     Devices,
@@ -24,7 +28,9 @@ pub enum Command {
 pub enum Event {
     Open(Box<Card>, egui::ColorImage),
     Preview(Box<Card>),
-    Snapshot(Vec<Card>, Vec<Message>),
+    Snapshot(Vec<Card>, Timeline),
+    Created(Id),
+    FileSaved,
     Sent(Id),
     Removed(Id),
     Saved,
@@ -79,6 +85,8 @@ impl Client {
                     Err(_) => continue,
                 };
                 let refresh_only = cmd.is_none();
+                #[cfg(windows)]
+                let opening = matches!(&cmd, Some(Command::Unlock(..)));
                 let operation = match &cmd {
                     Some(Command::Unlock(..)) => {
                         "Проверьте пароль и убедитесь, что профиль не открыт в другом процессе."
@@ -92,6 +100,12 @@ impl Client {
                     }
                     Some(Command::Add(_)) => {
                         "Не удалось добавить контакт. Проверьте адрес и список контактов."
+                    }
+                    Some(Command::File(..)) => {
+                        "Не удалось отправить файл. Максимум 128 КиБ. Проверьте очередь и контакты."
+                    }
+                    Some(Command::Group(..)) => {
+                        "Не удалось создать чат. Проверьте название и участников."
                     }
                     Some(Command::Send(..)) => {
                         "Не удалось поставить сообщение в очередь. Проверьте размер и свободное место."
@@ -219,8 +233,30 @@ impl Client {
                                     emit(Event::Removed(id));
                                 }
                                 Some(Command::Send(id, text)) => {
-                                    a.node.send(id, text).await?;
+                                    a.node.post(id, None, text.into_bytes()).await?;
                                     emit(Event::Sent(id));
+                                }
+                                Some(Command::Group(name, ids)) => {
+                                    emit(Event::Created(a.node.create_room(name, ids).await?));
+                                }
+                                Some(Command::File(id, path)) => {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|v| v.to_str())
+                                        .ok_or(Error::Invalid)?
+                                        .to_owned();
+                                    use tokio::io::AsyncReadExt;
+                                    let mut bytes = Vec::new();
+                                    tokio::fs::File::open(path)
+                                        .await?
+                                        .take(sync::chat::MAX_FILE as u64 + 1)
+                                        .read_to_end(&mut bytes)
+                                        .await?;
+                                    a.node.post(id, Some(name), bytes).await?;
+                                }
+                                Some(Command::SaveFile(path, bytes)) => {
+                                    tokio::fs::write(path, bytes).await?;
+                                    emit(Event::FileSaved);
                                 }
                                 None => {}
                                 _ => return Err(Error::Invalid),
@@ -228,14 +264,35 @@ impl Client {
                         }
                     }
                     let a = account.as_ref().ok_or(Error::Invalid)?;
-                    let messages = a.node.history().await?;
+                    let timeline = a.node.timeline().await?;
+                    let messages = &timeline.items;
+                    #[cfg(windows)]
+                    if !opening
+                        && !cfg!(test)
+                        && messages.iter().any(|m| {
+                            !m.outgoing
+                                && !previous.iter().any(|(id, time, _, _, _)| {
+                                    *id == m.peer && *time == m.timestamp
+                                })
+                        })
+                    {
+                        let _ = crate::tray::notify();
+                    }
                     let stamp: Vec<_> = messages
                         .iter()
-                        .map(|m| (m.peer, m.timestamp, m.delivery))
+                        .map(|m| {
+                            (
+                                m.peer,
+                                m.timestamp,
+                                m.delivery,
+                                m.text.len(),
+                                m.file.is_some(),
+                            )
+                        })
                         .collect();
                     if !refresh_only || stamp != previous {
                         previous = stamp;
-                        emit(Event::Snapshot(a.vault.contacts().await?, messages));
+                        emit(Event::Snapshot(a.vault.contacts().await?, timeline));
                     }
                     Ok(())
                 });
@@ -283,13 +340,13 @@ mod tests {
         assert!(matches!(next(),Event::Snapshot(v,_) if v.len()==1));
         send(Command::Send(b.card().id(), "secret-outgoing".into()));
         assert!(matches!(next(), Event::Sent(_)));
-        assert!(matches!(next(),Event::Snapshot(_,m) if m.len()==1));
+        assert!(matches!(next(),Event::Snapshot(_,m) if m.items.len()==1));
         send(Command::Lock);
         assert!(matches!(next(), Event::Locked));
         send(Command::Unlock(pass(), None));
         assert!(matches!(next(), Event::Open(..)));
         assert!(
-            matches!(next(),Event::Snapshot(_,m) if m.len()==1 && m[0].outgoing && m[0].text=="secret-outgoing")
+            matches!(next(),Event::Snapshot(_,m) if m.items.len()==1 && m.items[0].outgoing && m.items[0].text=="secret-outgoing")
         );
         send(Command::Lock);
         assert!(matches!(next(), Event::Locked));

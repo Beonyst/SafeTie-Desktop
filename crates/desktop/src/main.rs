@@ -2,11 +2,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #[cfg(windows)]
 mod rfcomm;
+#[cfg(windows)]
+mod tray;
 mod worker;
 use eframe::egui::*;
 use identity::{Card, Id};
 use std::{collections::HashMap, path::PathBuf};
-use storage::Message;
+use sync::chat::{Item as Message, Room};
 use worker::{Client, Command, Event};
 use zeroize::Zeroizing;
 const INK: Color32 = Color32::from_rgb(22, 51, 50);
@@ -60,6 +62,10 @@ fn main() -> eframe::Result {
             Ok(Box::new(App {
                 dark,
                 accent_blue,
+                #[cfg(windows)]
+                tray: tray::Tray::new(ctx),
+                #[cfg(windows)]
+                background: !theme_path.with_extension("no-background").exists(),
                 theme_path,
                 client: Client::start(path.clone(), ctx.clone()),
                 create: !path.exists(),
@@ -75,6 +81,8 @@ enum Page {
     Profile,
     Add,
     Remove,
+    Group,
+    Details,
 }
 #[derive(Default)]
 struct State {
@@ -88,6 +96,12 @@ struct State {
     qr: Option<TextureHandle>,
     contacts: Vec<Card>,
     messages: Vec<Message>,
+    rooms: std::collections::BTreeMap<Id, Room>,
+    members: Vec<Id>,
+    title: String,
+    pending_file: Option<(Id, PathBuf)>,
+    #[cfg(not(windows))]
+    file_path: String,
     filter: String,
     selected: Option<Id>,
     drafts: HashMap<Id, String>,
@@ -181,6 +195,10 @@ fn apply_theme(ctx: &Context, dark: bool, accent_blue: bool) {
     ctx.set_visuals(v);
 }
 struct App {
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    background: bool,
     dark: bool,
     accent_blue: bool,
     theme_path: PathBuf,
@@ -314,7 +332,18 @@ impl App {
                 Event::Snapshot(contacts, messages) => {
                     s.busy = false;
                     s.contacts = contacts;
-                    s.messages = messages;
+                    s.messages = messages.items;
+                    s.rooms = messages.rooms;
+                }
+                Event::Created(id) => {
+                    s.selected = Some(id);
+                    s.page = Page::Chat;
+                    s.members.clear();
+                    s.title.clear();
+                }
+                Event::FileSaved => {
+                    s.notice = "Файл сохранён".into();
+                    s.busy = false;
                 }
                 Event::Added => {
                     #[cfg(windows)]
@@ -543,6 +572,10 @@ impl App {
                     s.confirmed = false;
                     s.notice.clear();
                 }
+                if ui.button("+   Создать чат").clicked() {
+                    s.page = Page::Group;
+                    s.notice.clear();
+                }
                 ui.add_space(4.);
                 ui.label(
                     label(
@@ -558,6 +591,23 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let mut count = 0;
+                        for (id, room) in &s.rooms {
+                            if !room.name.to_lowercase().contains(&s.filter.to_lowercase()) {
+                                continue;
+                            }
+                            count += 1;
+                            if ui
+                                .selectable_label(
+                                    s.selected == Some(*id),
+                                    format!("Чат · {}", room.name),
+                                )
+                                .clicked()
+                            {
+                                s.selected = Some(*id);
+                                s.page = Page::Chat;
+                                s.notice.clear();
+                            }
+                        }
                         for card in &s.contacts {
                             if !card
                                 .name()
@@ -728,6 +778,15 @@ impl App {
                             }
                         }
                     });
+                    #[cfg(windows)]
+                    if self.tray.is_some(){
+                        if ui.checkbox(&mut self.background,"При закрытии сворачивать в трей").changed(){
+                            let path=self.theme_path.with_extension("no-background");
+                            let saved=if self.background{std::fs::remove_file(path)}else{std::fs::write(path,[])};
+                            if saved.is_err(){s.notice="Не удалось сохранить настройку".into();}
+                        }
+                        ui.label(label("В трее профиль остаётся открытым для обмена. Выход — через меню значка SafeTie.",14.,colors.muted));
+                    }else{ui.label("Трей недоступен. Закрытие окна завершит работу.");}
                     if s.deleting {
                         ui.label("Ключи, контакты, переписка и очередь на этом устройстве будут удалены безвозвратно.");
                         if ui.button("Отмена").clicked() {
@@ -861,8 +920,39 @@ impl App {
                     }
                 }
             }
-            Page::Chat | Page::Remove => {
-                let Some(card) = s.contacts.iter().find(|c| Some(c.id()) == s.selected) else {
+            Page::Group => {
+                ui.heading("Создать чат");
+                field(ui, &mut s.title, "Название чата", false);
+                ui.label("Выберите от 2 до 5 контактов. Для ответов всем участникам нужно добавить друг друга.");
+                ScrollArea::vertical()
+                    .max_height(ui.available_height() - 84.)
+                    .show(ui, |ui| {
+                        for c in &s.contacts {
+                            let mut checked = s.members.contains(&c.id());
+                            if ui.checkbox(&mut checked, c.name()).changed() {
+                                if checked && s.members.len() < 5 {
+                                    s.members.push(c.id());
+                                } else {
+                                    s.members.retain(|i| *i != c.id());
+                                }
+                            }
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        s.members.len() >= 2 && !s.title.trim().is_empty() && s.title.len() <= 80,
+                        Button::new("Создать чат"),
+                    )
+                    .clicked()
+                {
+                    let cmd = Command::Group(s.title.trim().to_owned(), s.members.clone());
+                    self.command(cmd);
+                }
+            }
+            Page::Chat | Page::Remove | Page::Details => {
+                let card = s.contacts.iter().find(|c| Some(c.id()) == s.selected);
+                let room = s.selected.and_then(|id| s.rooms.get(&id));
+                let Some(id) = s.selected.filter(|_| card.is_some() || room.is_some()) else {
                     ui.add_space((ui.available_height() * 0.5 - 130.).max(0.));
                     ui.vertical_centered(|ui| {
                         mark(ui, 70., colors);
@@ -891,9 +981,38 @@ impl App {
                     });
                     return;
                 };
-                let id = card.id();
+                let name = card
+                    .map(Card::name)
+                    .or_else(|| room.map(|r| r.name.as_str()))
+                    .unwrap_or_default();
+                if s.page == Page::Details {
+                    ui.heading(name);
+                    if let Some(c) = card {
+                        ui.label("Отпечаток контакта");
+                        ui.monospace(fingerprint(c));
+                        if ui.button("Удалить контакт").clicked() {
+                            s.page = Page::Remove;
+                        }
+                    } else if let Some(r) = room {
+                        ui.label("Участники");
+                        for member in &r.members {
+                            ui.label(if *member == me.id() {
+                                "Вы"
+                            } else {
+                                s.contacts
+                                    .iter()
+                                    .find(|c| c.id() == *member)
+                                    .map_or("Нет в контактах", Card::name)
+                            });
+                        }
+                    }
+                    if ui.button("К переписке").clicked() {
+                        s.page = Page::Chat;
+                    }
+                    return;
+                }
                 if s.page == Page::Remove {
-                    ui.heading(format!("Удалить контакт «{}»?", card.name()));
+                    ui.heading(format!("Удалить контакт «{name}»?"));
                     ui.label("Для повторного добавления потребуется QR-код. Сообщения в очереди сохранятся до истечения срока.");
                     if ui.button("Отмена").clicked() {
                         s.page = Page::Chat;
@@ -906,18 +1025,16 @@ impl App {
                     }
                     return;
                 }
-                ui.horizontal(|ui| {
-                    ui.label(label(card.name(), 24., colors.ink).strong())
-                        .on_hover_text(fingerprint(card));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Удалить контакт").clicked() {
-                            s.page = Page::Remove;
-                        }
-                    });
-                });
+                if ui
+                    .button(label(name, 24., colors.accent).strong())
+                    .on_hover_text("Данные чата")
+                    .clicked()
+                {
+                    s.page = Page::Details;
+                }
                 #[cfg(windows)]
-                if ui.button("Привязать телефон по QR").clicked() {
+                if card.is_some() && ui.button("Привязать телефон по QR").clicked()
+                {
                     self.command(Command::Devices);
                     return;
                 }
@@ -931,6 +1048,38 @@ impl App {
                     colors.muted,
                 ));
                 ui.separator();
+                let mut file_action: Option<Command> = None;
+                #[cfg(not(windows))]
+                field(
+                    ui,
+                    &mut s.file_path,
+                    "Путь к файлу для отправки или сохранения",
+                    false,
+                );
+                if let Some((peer, path)) = &s.pending_file
+                    && *peer == id
+                {
+                    ui.label(format!(
+                        "Отправить файл «{}» в «{name}»?",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    let (send, cancel) = ui
+                        .horizontal(|ui| {
+                            (
+                                ui.button("Отправить файл").clicked(),
+                                ui.button("Отмена").clicked(),
+                            )
+                        })
+                        .inner;
+                    if send || cancel {
+                        let file = path.clone();
+                        s.pending_file = None;
+                        if send {
+                            self.command(Command::File(id, file));
+                        }
+                        return;
+                    }
+                }
                 ScrollArea::vertical()
                     .id_salt(id)
                     .stick_to_bottom(true)
@@ -959,6 +1108,36 @@ impl App {
                                         .show(ui, |ui| {
                                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                                 ui.set_max_width(width);
+                                                if room.is_some() && !m.outgoing {
+                                                    ui.label(label(
+                                                        s.contacts
+                                                            .iter()
+                                                            .find(|c| c.id() == m.author)
+                                                            .map_or("Участник", Card::name),
+                                                        14.,
+                                                        colors.accent,
+                                                    ));
+                                                }
+                                                #[cfg(windows)]
+                                                if let Some((filename, bytes)) = &m.file
+                                                    && ui.button("Сохранить файл").clicked()
+                                                    && let Some(p) = rfd::FileDialog::new()
+                                                        .set_file_name(filename)
+                                                        .save_file()
+                                                {
+                                                    file_action =
+                                                        Some(Command::SaveFile(p, bytes.clone()));
+                                                }
+                                                #[cfg(not(windows))]
+                                                if let Some((_, bytes)) = &m.file
+                                                    && ui.button("Сохранить файл").clicked()
+                                                    && !s.file_path.is_empty()
+                                                {
+                                                    file_action = Some(Command::SaveFile(
+                                                        s.file_path.clone().into(),
+                                                        bytes.clone(),
+                                                    ));
+                                                }
                                                 ui.add(Label::new(&m.text).wrap().selectable(true));
                                                 let t = m.timestamp / 60000;
                                                 ui.label(label(
@@ -987,6 +1166,19 @@ impl App {
                 let draft = s.drafts.entry(id).or_default();
                 let mut send = false;
                 ui.horizontal(|ui| {
+                    #[cfg(windows)]
+                    if ui
+                        .button("Файл")
+                        .on_hover_text("Отправить файл до 128 КиБ")
+                        .clicked()
+                        && let Some(p) = rfd::FileDialog::new().pick_file()
+                    {
+                        s.pending_file = Some((id, p));
+                    }
+                    #[cfg(not(windows))]
+                    if ui.button("Файл").clicked() && !s.file_path.is_empty() {
+                        s.pending_file = Some((id, s.file_path.clone().into()));
+                    }
                     let w = ui.available_width() - 132.;
                     let r = ui.add(
                         TextEdit::singleline(draft)
@@ -1000,6 +1192,10 @@ impl App {
                         r.request_focus();
                     }
                 });
+                if let Some(cmd) = file_action {
+                    self.command(cmd);
+                    return;
+                }
                 if send && !draft.trim().is_empty() {
                     if draft.len() > 4096 {
                         s.notice = "Максимальный размер — 4096 байтов.".into();
@@ -1016,6 +1212,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let colors = palette(self.dark, self.accent_blue);
         self.receive(ctx);
+        #[cfg(windows)]
+        if self.background
+            && self.state.me.is_some()
+            && let Some(tray) = &self.tray
+        {
+            tray.hide_on_close(ctx);
+        }
         if self.state.me.is_none() {
             self.login(ctx);
             return;
