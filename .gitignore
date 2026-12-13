@@ -5,3 +5,4 @@
 *.redb
 /dist/
 /SafeTie-Android/
+*.safetie-hello

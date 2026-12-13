@@ -1066,6 +1066,7 @@ dependencies = [
  "eframe",
  "identity",
  "protocol-btp",
+ "raw-window-handle",
  "rfd",
  "storage",
  "sync",

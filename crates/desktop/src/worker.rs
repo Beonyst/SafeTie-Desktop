@@ -9,6 +9,10 @@ use sync::chat::Timeline;
 use zeroize::Zeroizing;
 
 pub enum Command {
+    #[cfg(windows)]
+    Hello(crate::hello::Challenge),
+    #[cfg(windows)]
+    ConfigureHello(Option<crate::hello::Challenge>),
     Unlock(Zeroizing<String>, Option<(String, [u8; 6])>),
     Scan(PathBuf),
     Add(Box<Card>),
@@ -26,6 +30,8 @@ pub enum Command {
     Lock,
 }
 pub enum Event {
+    #[cfg(windows)]
+    HelloChanged(bool),
     Open(Box<Card>, egui::ColorImage),
     Preview(Box<Card>),
     Snapshot(Vec<Card>, Timeline),
@@ -86,8 +92,12 @@ impl Client {
                 };
                 let refresh_only = cmd.is_none();
                 #[cfg(windows)]
-                let opening = matches!(&cmd, Some(Command::Unlock(..)));
+                let opening = matches!(&cmd, Some(Command::Unlock(..) | Command::Hello(_)));
                 let operation = match &cmd {
+                    #[cfg(windows)]
+                    Some(Command::Hello(_) | Command::ConfigureHello(_)) => {
+                        "Windows Hello недоступен или проверка отменена. Используйте пароль."
+                    }
                     Some(Command::Unlock(..)) => {
                         "Проверьте пароль и убедитесь, что профиль не открыт в другом процессе."
                     }
@@ -113,9 +123,19 @@ impl Client {
                     _ => "Операция не выполнена. Проверьте доступ к файлу.",
                 };
                 let result: Result<()> = rt.block_on(async {
-                    match cmd {
+                    let login = match cmd {
                         Some(Command::Unlock(pass, init)) => {
-                            let vault = Vault::unlock(path.clone(), pass).await?;
+                            Ok((Vault::unlock(path.clone(), pass).await?, init))
+                        }
+                        #[cfg(windows)]
+                        Some(Command::Hello(challenge)) => {
+                            let key = crate::hello::unlock(&path, challenge)?;
+                            Ok((Vault::resume(path.clone(), key).await?, None))
+                        }
+                        other => Err(other),
+                    };
+                    match login {
+                        Ok((vault, init)) => {
                             let me = vault.identity(init).await?;
                             let card = me.card().clone();
                             let node = Node::new(vault.clone(), me.clone());
@@ -154,7 +174,7 @@ impl Client {
                                 radio,
                             });
                         }
-                        Some(mode @ (Command::Lock | Command::Delete)) => {
+                        Err(Some(mode @ (Command::Lock | Command::Delete))) => {
                             if let Some(task) = account.as_mut().and_then(|a| a.radio.take()) {
                                 task.abort();
                                 let _ = task.await;
@@ -162,6 +182,11 @@ impl Client {
                             account = None;
                             previous.clear();
                             if matches!(mode, Command::Delete) {
+                                #[cfg(windows)]
+                                if crate::hello::forget(&path).is_err() {
+                                    emit(Event::Locked);
+                                    return Err(Error::Storage);
+                                }
                                 if std::fs::remove_file(&path).is_err() {
                                     emit(Event::Locked);
                                     return Err(Error::Storage);
@@ -172,9 +197,24 @@ impl Client {
                             }
                             return Ok(());
                         }
-                        other => {
+                        Err(other) => {
                             let a = account.as_ref().ok_or(Error::Invalid)?;
                             match other {
+                                #[cfg(windows)]
+                                Some(Command::ConfigureHello(challenge)) => {
+                                    let enabled = challenge.is_some();
+                                    if let Some(challenge) = challenge {
+                                        crate::hello::enroll(
+                                            &path,
+                                            challenge,
+                                            a.vault.session_key(),
+                                        )?;
+                                    } else {
+                                        crate::hello::forget(&path)?;
+                                    }
+                                    emit(Event::HelloChanged(enabled));
+                                    return Ok(());
+                                }
                                 #[cfg(windows)]
                                 Some(Command::Devices) => {
                                     let list = tokio::time::timeout(

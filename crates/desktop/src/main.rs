@@ -1,5 +1,7 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#[cfg(windows)]
+mod hello;
 #[cfg(windows)]
 mod rfcomm;
 #[cfg(windows)]
@@ -67,6 +69,16 @@ fn main() -> eframe::Result {
                 #[cfg(windows)]
                 background: !theme_path.with_extension("no-background").exists(),
                 theme_path,
+                #[cfg(windows)]
+                window: {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    match cc.window_handle().map(|h| h.as_raw()) {
+                        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+                        _ => 0,
+                    }
+                },
+                #[cfg(windows)]
+                hello_enabled: hello::file(&path).is_file(),
                 client: Client::start(path.clone(), ctx.clone()),
                 create: !path.exists(),
                 state: State::default(),
@@ -95,7 +107,7 @@ struct State {
     me: Option<Card>,
     qr: Option<TextureHandle>,
     contacts: Vec<Card>,
-    messages: Vec<Message>,
+    messages: Vec<std::sync::Arc<Message>>,
     rooms: std::collections::BTreeMap<Id, Room>,
     members: Vec<Id>,
     title: String,
@@ -195,6 +207,10 @@ fn apply_theme(ctx: &Context, dark: bool, accent_blue: bool) {
     ctx.set_visuals(v);
 }
 struct App {
+    #[cfg(windows)]
+    window: isize,
+    #[cfg(windows)]
+    hello_enabled: bool,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
     #[cfg(windows)]
@@ -368,7 +384,22 @@ impl App {
                     s.selected = None;
                     s.page = Page::Chat
                 }
+                #[cfg(windows)]
+                Event::HelloChanged(enabled) => {
+                    self.hello_enabled = enabled;
+                    s.busy = false;
+                    s.notice = if enabled {
+                        "Вход через Windows Hello включён"
+                    } else {
+                        "Вход через Windows Hello отключён"
+                    }
+                    .into();
+                }
                 Event::Deleted => {
+                    #[cfg(windows)]
+                    {
+                        self.hello_enabled = false;
+                    }
                     self.create = true;
                     self.state = State::default();
                 }
@@ -496,6 +527,16 @@ impl App {
                 )
             })
             .inner;
+        #[cfg(windows)]
+        if !self.create
+            && self.hello_enabled
+            && !s.busy
+            && ui.button("Войти через Windows Hello").clicked()
+        {
+            s.pass.clear();
+            self.command(Command::Hello(hello::Challenge::start(self.window, false)));
+            return;
+        }
         if !s.notice.is_empty() {
             ui.label(label(&s.notice, 14., colors.error));
         }
@@ -787,6 +828,14 @@ impl App {
                         }
                         ui.label(label("В трее профиль остаётся открытым для обмена. Выход — через меню значка SafeTie.",14.,colors.muted));
                     }else{ui.label("Трей недоступен. Закрытие окна завершит работу.");}
+                    #[cfg(windows)]
+                    {
+                        let title=if self.hello_enabled{"Отключить Windows Hello"}else{"Включить вход через Windows Hello"};
+                        if ui.button(title).clicked(){
+                            pending_command=Some(Command::ConfigureHello(if self.hello_enabled{None}else{Some(hello::Challenge::start(self.window,true))}));
+                        }
+                        ui.label(label("Лицо, отпечаток или PIN по настройкам Windows. Копия ключа защищена учётной записью Windows.",14.,colors.muted));
+                    }
                     if s.deleting {
                         ui.label("Ключи, контакты, переписка и очередь на этом устройстве будут удалены безвозвратно.");
                         if ui.button("Отмена").clicked() {
