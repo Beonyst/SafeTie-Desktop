@@ -194,7 +194,7 @@ fn label(t: impl Into<String>, size: f32, c: Color32) -> RichText {
 fn primary(ui: &mut Ui, name: &str, width: f32, accent: Color32) -> bool {
     ui.add_sized(
         [width, 44.],
-        Button::new(label(name, 16., WHITE).strong())
+        Button::new(label(name, 16., if ui.visuals().dark_mode { INK } else { WHITE }).strong())
             .fill(accent)
             .corner_radius(10),
     )
@@ -209,20 +209,20 @@ fn field(ui: &mut Ui, s: &mut String, hint: &str, secret: bool) -> Response {
             .margin(Margin::symmetric(12, 11)),
     )
 }
-fn mark(ui: &mut Ui, size: f32) {
+fn mark(ui: &mut Ui, size: f32, colors: Palette) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(r, size * 0.3, MINT);
+    p.rect_filled(r, size * 0.3, colors.accent);
     let dot = |x, y| r.min + vec2(x, y) * size;
     for (x, y) in [(0.32, 0.58), (0.68, 0.42)] {
-        p.circle_filled(dot(x, y), size * 0.135, TEAL);
+        p.circle_filled(dot(x, y), size * 0.135, colors.surface);
     }
     p.line_segment(
         [dot(0.32, 0.58), dot(0.68, 0.42)],
-        Stroke::new(size * 0.1, TEAL),
+        Stroke::new(size * 0.1, colors.surface),
     );
 }
-fn illustration(ui: &mut Ui, w: f32) {
+fn illustration(ui: &mut Ui, w: f32, colors: Palette) {
     let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.59), Sense::hover());
     let p = ui.painter().with_clip_rect(r);
     let pt = |x, y| r.min + vec2(x, y) * w;
@@ -230,7 +230,7 @@ fn illustration(ui: &mut Ui, w: f32) {
         p.circle_stroke(
             pt(0.5, 0.295),
             w * 0.105 * i as f32,
-            Stroke::new(1_f32, Color32::from_rgb(58, 100, 92)),
+            Stroke::new(1_f32, colors.accent.gamma_multiply(0.25)),
         );
     }
     let points = [
@@ -240,7 +240,10 @@ fn illustration(ui: &mut Ui, w: f32) {
         pt(0.75, 0.16),
         pt(0.91, 0.28),
     ];
-    p.add(Shape::line(points.to_vec(), Stroke::new(2_f32, MINT)));
+    p.add(Shape::line(
+        points.to_vec(),
+        Stroke::new(2_f32, colors.accent),
+    ));
     for (i, point) in points.iter().enumerate() {
         p.circle_filled(
             *point,
@@ -248,16 +251,20 @@ fn illustration(ui: &mut Ui, w: f32) {
             if i == 2 {
                 Color32::from_rgb(251, 187, 94)
             } else {
-                MINT
+                colors.accent
             },
         );
-        p.circle_filled(*point, 3., INK);
+        p.circle_filled(*point, 3., colors.surface);
     }
-    for (x, y, c) in [(0.19, 0.25, MINT), (0.59, 0.34, WHITE)] {
+    for (x, y, c) in [(0.19, 0.25, colors.accent), (0.59, 0.34, colors.accent)] {
         let b = Rect::from_min_size(pt(x, y), vec2(w * 0.24, w * 0.135));
         p.rect_filled(b, 16., c);
         for j in 0..3 {
-            p.circle_filled(b.center() + vec2((j - 1) as f32 * w * 0.044, 0.), 3.8, TEAL);
+            p.circle_filled(
+                b.center() + vec2((j - 1) as f32 * w * 0.044, 0.),
+                3.8,
+                colors.surface,
+            );
         }
     }
 }
@@ -365,22 +372,22 @@ impl App {
         SidePanel::left("cover")
             .exact_width(ctx.screen_rect().width() * 0.43)
             .resizable(false)
-            .frame(Frame::new().fill(INK).inner_margin(38))
+            .frame(Frame::new().fill(colors.mint).inner_margin(38))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    mark(ui, 44.);
-                    ui.label(label("SafeTie", 27., WHITE).strong());
+                    mark(ui, 44., colors);
+                    ui.label(label("SafeTie", 27., colors.accent).strong());
                 });
                 let width = ui.available_width();
                 ui.add_space((ui.available_height() - width * 0.59 - 158.) * 0.45);
-                illustration(ui, width);
+                illustration(ui, width, colors);
                 ui.add_space(22.);
-                ui.label(label("Связь без интернета", 26., WHITE).strong());
+                ui.label(label("Связь без интернета", 26., colors.accent).strong());
                 let tagline = concat!(
                     "Обменивайтесь сообщениями при встрече. ",
                     "Доверенные контакты могут передать их дальше."
                 );
-                ui.label(label(tagline, 17., MINT));
+                ui.label(label(tagline, 17., colors.ink));
             });
         CentralPanel::default()
             .frame(Frame::new().fill(colors.surface))
@@ -514,7 +521,7 @@ impl App {
             .show(ctx, |ui| {
                 let s = &mut self.state;
                 ui.horizontal(|ui| {
-                    mark(ui, 36.);
+                    mark(ui, 36., colors);
                     ui.label(label("SafeTie", 23., colors.ink).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Профиль").clicked() {
@@ -858,7 +865,7 @@ impl App {
                 let Some(card) = s.contacts.iter().find(|c| Some(c.id()) == s.selected) else {
                     ui.add_space((ui.available_height() * 0.5 - 130.).max(0.));
                     ui.vertical_centered(|ui| {
-                        mark(ui, 70.);
+                        mark(ui, 70., colors);
                         ui.add_space(12.);
                         ui.label(
                             label(
@@ -958,7 +965,7 @@ impl App {
                                                     format!(
                                                         "{}  ·  {:02}:{:02} UTC",
                                                         if m.outgoing {
-                                                            "В очереди"
+                                                            m.delivery.label()
                                                         } else {
                                                             "Получено"
                                                         },

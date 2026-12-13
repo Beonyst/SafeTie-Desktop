@@ -229,7 +229,10 @@ impl Client {
                     }
                     let a = account.as_ref().ok_or(Error::Invalid)?;
                     let messages = a.node.history().await?;
-                    let stamp: Vec<_> = messages.iter().map(|m| (m.peer, m.timestamp)).collect();
+                    let stamp: Vec<_> = messages
+                        .iter()
+                        .map(|m| (m.peer, m.timestamp, m.delivery))
+                        .collect();
                     if !refresh_only || stamp != previous {
                         previous = stamp;
                         emit(Event::Snapshot(a.vault.contacts().await?, messages));
