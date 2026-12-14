@@ -82,7 +82,12 @@ impl Link for Channel {
             .map_err(unavailable)?
             .cast()
             .map_err(unavailable)?;
-        if op.await.map_err(unavailable)? != n {
+        if tokio::time::timeout(std::time::Duration::from_secs(30), op.into_future())
+            .await
+            .map_err(|_| Error::Limit)?
+            .map_err(unavailable)?
+            != n
+        {
             return Err(Error::Invalid);
         }
         self.reader.ReadBytes(bytes).map_err(unavailable)
@@ -95,7 +100,12 @@ impl Link for Channel {
             .map_err(unavailable)?
             .cast()
             .map_err(unavailable)?;
-        if op.await.map_err(unavailable)? != bytes.len() as u32 {
+        if tokio::time::timeout(std::time::Duration::from_secs(30), op.into_future())
+            .await
+            .map_err(|_| Error::Limit)?
+            .map_err(unavailable)?
+            != bytes.len() as u32
+        {
             return Err(Error::Invalid);
         }
         Ok(())
@@ -135,9 +145,13 @@ pub async fn exchange(
     device: &str,
     invite: Option<String>,
 ) -> Result<()> {
-    let channel = connect(device, sync::meeting::SERVICE.to_be_bytes())
-        .await
-        .map_err(unavailable)?;
+    let channel = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        connect(device, sync::meeting::SERVICE.to_be_bytes()),
+    )
+    .await
+    .map_err(|_| Error::Limit)?
+    .map_err(unavailable)?;
     let address = channel.address.clone();
     sync::meeting::exchange(node, Box::new(channel), true, card, invite, &address).await?;
     Ok(())
@@ -150,7 +164,7 @@ pub async fn auto(node: Node, v: storage::Vault) {
             for card in contacts {
                 if let Ok(Some(addr)) = v.route(card.id()).await {
                     let _ = timeout(
-                        Duration::from_secs(30),
+                        Duration::from_secs(300),
                         exchange(&node, Some(card), &addr, None),
                     )
                     .await;

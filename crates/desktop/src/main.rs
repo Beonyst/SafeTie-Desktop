@@ -1218,7 +1218,7 @@ impl App {
                     #[cfg(windows)]
                     if ui
                         .button("Файл")
-                        .on_hover_text("Отправить файл до 128 КиБ")
+                        .on_hover_text("Отправить файл до 1 МиБ")
                         .clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_file()
                     {
