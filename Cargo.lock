@@ -1065,6 +1065,7 @@ dependencies = [
  "dirs",
  "eframe",
  "identity",
+ "image",
  "protocol-btp",
  "raw-window-handle",
  "rfd",
@@ -2292,6 +2293,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4081,6 +4084,7 @@ dependencies = [
  "async-trait",
  "crypto",
  "identity",
+ "image",
  "postcard",
  "redb",
  "serde",

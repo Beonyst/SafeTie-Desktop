@@ -18,6 +18,9 @@ pub enum Command {
     Add(Box<Card>),
     Remove(Id),
     Send(Id, String),
+    React(Id, Id, usize),
+    Profile(String, Avatar, bool),
+    WatchProfile(Option<Id>),
     Group(String, Vec<Id>),
     File(Id, PathBuf),
     SaveFile(PathBuf, Vec<u8>),
@@ -29,10 +32,35 @@ pub enum Command {
     Delete,
     Lock,
 }
+pub enum Avatar {
+    Keep,
+    Clear,
+    Load(PathBuf),
+}
+fn photo(profile: &storage::Profile) -> Result<Option<egui::ColorImage>> {
+    if profile.avatar().is_empty() {
+        return Ok(None);
+    }
+    let rgba = image::load_from_memory(profile.avatar())
+        .map_err(|_| Error::Invalid)?
+        .into_rgba8();
+    Ok(Some(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )))
+}
 pub enum Event {
+    Profile(Option<egui::ColorImage>),
+    ContactProfile(Id, String, Option<egui::ColorImage>),
     #[cfg(windows)]
     HelloChanged(bool),
-    Open(Box<Card>, egui::ColorImage),
+    Open(
+        Box<Card>,
+        egui::ColorImage,
+        String,
+        Option<egui::ColorImage>,
+        bool,
+    ),
     Preview(Box<Card>),
     Snapshot(Vec<Card>, Timeline),
     Created(Id),
@@ -83,6 +111,7 @@ impl Client {
             };
             let mut account: Option<Account> = None;
             let mut previous = Vec::new();
+            let mut watched: Option<(Id, u64)> = None;
             loop {
                 let cmd = match rx.recv_timeout(Duration::from_secs(3)) {
                     Ok(c) => Some(c),
@@ -116,6 +145,12 @@ impl Client {
                     }
                     Some(Command::Group(..)) => {
                         "Не удалось создать чат. Проверьте название и участников."
+                    }
+                    Some(Command::Profile(..)) => {
+                        "Проверьте описание и изображение. Нужен PNG или JPEG до 8 МиБ."
+                    }
+                    Some(Command::React(..)) => {
+                        "Не удалось отправить реакцию. Максимум две на сообщение."
                     }
                     Some(Command::Send(..)) => {
                         "Не удалось поставить сообщение в очередь. Проверьте размер и свободное место."
@@ -165,7 +200,14 @@ impl Client {
                                     vault.clone(),
                                 )))
                             };
-                            emit(Event::Open(Box::new(card.clone()), qr));
+                            let profile = vault.profile().await?;
+                            emit(Event::Open(
+                                Box::new(card.clone()),
+                                qr,
+                                profile.bio().to_owned(),
+                                photo(&profile)?,
+                                profile.shared,
+                            ));
                             account = Some(Account {
                                 vault,
                                 node,
@@ -181,6 +223,7 @@ impl Client {
                             }
                             account = None;
                             previous.clear();
+                            watched = None;
                             if matches!(mode, Command::Delete) {
                                 #[cfg(windows)]
                                 if crate::hello::forget(&path).is_err() {
@@ -272,6 +315,50 @@ impl Client {
                                     a.vault.remove(id).await?;
                                     emit(Event::Removed(id));
                                 }
+                                Some(Command::React(id, post, index)) => {
+                                    a.node.react(id, post, index).await?
+                                }
+                                Some(Command::WatchProfile(None)) => {
+                                    watched = None;
+                                    return Ok(());
+                                }
+                                Some(Command::WatchProfile(Some(id))) => {
+                                    watched = None;
+                                    let profile = a.vault.contact_profile(id).await?;
+                                    watched = Some((id, profile.revision()));
+                                    emit(Event::ContactProfile(
+                                        id,
+                                        profile.bio().to_owned(),
+                                        photo(&profile)?,
+                                    ));
+                                    return Ok(());
+                                }
+                                Some(Command::Profile(bio, avatar, shared)) => {
+                                    let mut profile = a.vault.profile().await?;
+                                    let bytes = match avatar {
+                                        Avatar::Keep => None,
+                                        Avatar::Clear => Some(vec![]),
+                                        Avatar::Load(path) => {
+                                            use tokio::io::AsyncReadExt;
+                                            let mut data = vec![];
+                                            tokio::fs::File::open(path)
+                                                .await?
+                                                .take(storage::MAX_AVATAR as u64 + 1)
+                                                .read_to_end(&mut data)
+                                                .await?;
+                                            if data.is_empty() {
+                                                return Err(Error::Invalid);
+                                            }
+                                            Some(data)
+                                        }
+                                    };
+                                    profile.shared = shared;
+                                    profile.update(bio, bytes.as_deref())?;
+                                    let image = photo(&profile)?;
+                                    a.vault.save_profile(profile).await?;
+                                    emit(Event::Profile(image));
+                                    return Ok(());
+                                }
                                 Some(Command::Send(id, text)) => {
                                     a.node.post(id, None, text.into_bytes()).await?;
                                     emit(Event::Sent(id));
@@ -304,6 +391,17 @@ impl Client {
                         }
                     }
                     let a = account.as_ref().ok_or(Error::Invalid)?;
+                    if let Some((id, last)) = watched {
+                        let profile = a.vault.contact_profile(id).await?;
+                        if last != profile.revision() {
+                            emit(Event::ContactProfile(
+                                id,
+                                profile.bio().to_owned(),
+                                photo(&profile)?,
+                            ));
+                            watched = Some((id, profile.revision()));
+                        }
+                    }
                     let timeline = a.node.timeline().await?;
                     let messages = &timeline.items;
                     #[cfg(windows)]
@@ -325,7 +423,7 @@ impl Client {
                                 m.peer,
                                 m.timestamp,
                                 m.delivery,
-                                m.text.len(),
+                                m.revision,
                                 m.file.is_some(),
                             )
                         })
@@ -370,6 +468,12 @@ mod tests {
         send(Command::Unlock(pass(), Some(("Анна".into(), [1; 6]))));
         assert!(matches!(next(), Event::Open(..)));
         assert!(matches!(next(), Event::Snapshot(..)));
+        send(Command::Profile(
+            "Проверка".into(),
+            Avatar::Load(qr.clone()),
+            true,
+        ));
+        assert!(matches!(next(), Event::Profile(Some(_))));
         send(Command::Scan(qr.clone()));
         let Event::Preview(c) = next() else {
             panic!("QR")
@@ -378,13 +482,17 @@ mod tests {
         send(Command::Add(c));
         assert!(matches!(next(), Event::Added));
         assert!(matches!(next(),Event::Snapshot(v,_) if v.len()==1));
+        send(Command::WatchProfile(Some(b.card().id())));
+        assert!(
+            matches!(next(),Event::ContactProfile(id,bio,None) if id==b.card().id() && bio.is_empty())
+        );
         send(Command::Send(b.card().id(), "secret-outgoing".into()));
         assert!(matches!(next(), Event::Sent(_)));
         assert!(matches!(next(),Event::Snapshot(_,m) if m.items.len()==1));
         send(Command::Lock);
         assert!(matches!(next(), Event::Locked));
         send(Command::Unlock(pass(), None));
-        assert!(matches!(next(), Event::Open(..)));
+        assert!(matches!(next(), Event::Open(_,_,bio,Some(_),true) if bio=="Проверка"));
         assert!(
             matches!(next(),Event::Snapshot(_,m) if m.items.len()==1 && m.items[0].outgoing && m.items[0].text=="secret-outgoing")
         );

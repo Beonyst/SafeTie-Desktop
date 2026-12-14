@@ -11,7 +11,7 @@ use eframe::egui::*;
 use identity::{Card, Id};
 use std::{collections::HashMap, path::PathBuf};
 use sync::chat::{Item as Message, Room};
-use worker::{Client, Command, Event};
+use worker::{Avatar, Client, Command, Event};
 use zeroize::Zeroizing;
 const INK: Color32 = Color32::from_rgb(22, 51, 50);
 const TEAL: Color32 = Color32::from_rgb(0, 104, 89);
@@ -21,6 +21,147 @@ const BG: Color32 = Color32::from_rgb(243, 247, 244);
 const WHITE: Color32 = Color32::WHITE;
 const RED: Color32 = Color32::from_rgb(169, 47, 38);
 
+fn profile_editor(
+    ui: &mut Ui,
+    bio: &mut String,
+    avatar: Option<&TextureHandle>,
+    shared: &mut bool,
+    #[cfg(not(windows))] path: &mut String,
+    colors: Palette,
+) -> Option<Command> {
+    let mut command = None;
+    if let Some(photo) = avatar {
+        ui.add(Image::new((photo.id(), Vec2::splat(88.))).corner_radius(44));
+    }
+    ui.label(label(
+        format!("О себе · {}/160", bio.chars().count()),
+        14.,
+        colors.muted,
+    ));
+    ui.add(
+        TextEdit::singleline(bio)
+            .char_limit(160)
+            .hint_text("Короткое описание")
+            .desired_width(f32::INFINITY),
+    );
+    #[cfg(not(windows))]
+    field(ui, path, "Путь к JPEG или PNG", false);
+    ui.checkbox(shared, "Показывать аватар и описание моим контактам");
+    ui.small("Изменения видны после следующего прямого обмена по Bluetooth.");
+    ui.horizontal_wrapped(|ui| {
+        let mut save = None;
+        if ui.button("Сохранить профиль").clicked() {
+            save = Some(Avatar::Keep);
+        }
+        if ui.button("Выбрать аватар и сохранить").clicked() {
+            #[cfg(windows)]
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Фото", &["jpg", "jpeg", "png"])
+                .pick_file()
+            {
+                save = Some(Avatar::Load(path));
+            }
+            #[cfg(not(windows))]
+            {
+                save = Some(Avatar::Load(path.trim_matches('"').into()));
+            }
+        }
+        if avatar.is_some() && ui.button("Убрать аватар").clicked() {
+            save = Some(Avatar::Clear);
+        }
+        if let Some(avatar) = save {
+            command = Some(Command::Profile(bio.clone(), avatar, *shared));
+        }
+    });
+
+    command
+}
+
+fn reaction_hold(ctx: &Context, rect: Rect, post: Id, holding: &mut Option<(Id, f64)>) -> bool {
+    let (down, pressed, inside, time) = ctx.input(|i| {
+        let p = &i.pointer;
+        let inside = p
+            .press_origin()
+            .zip(p.interact_pos())
+            .is_some_and(|(a, b)| rect.contains(a) && rect.contains(b) && a.distance(b) < 7.);
+        (p.primary_down(), p.primary_pressed(), inside, i.time)
+    });
+    if pressed && inside {
+        *holding = Some((post, time));
+    }
+    if let Some((held, start)) = *holding
+        && held == post
+    {
+        if !down || !inside {
+            *holding = None;
+        } else if time - start >= 0.5 {
+            *holding = None;
+            return true;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+    }
+    false
+}
+
+#[test]
+fn reaction_requires_stationary_hold() {
+    let ctx = Context::default();
+    let mut holding = None;
+    let mut step = |time, events| {
+        let mut opened = false;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                opened |= reaction_hold(
+                    ctx,
+                    Rect::from_min_size(Pos2::ZERO, vec2(80., 40.)),
+                    [1; 32],
+                    &mut holding,
+                );
+            },
+        );
+        opened
+    };
+    let press = |pressed| eframe::egui::Event::PointerButton {
+        pos: pos2(10., 10.),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(!step(0., vec![press(true)]));
+    assert!(!step(0.2, vec![press(false)]));
+    assert!(!step(1., vec![press(true)]));
+    assert!(!step(
+        1.1,
+        vec![eframe::egui::Event::PointerMoved(pos2(30., 10.))]
+    ));
+    assert!(!step(1.6, vec![press(false)]));
+    assert!(!step(2., vec![press(true)]));
+    assert!(!step(2.4, vec![]));
+    assert!(step(2.51, vec![]));
+    assert!(!step(2.8, vec![]));
+}
+fn reaction_name(ui: &Ui, index: usize) -> String {
+    let emoji = sync::chat::REACTIONS[index];
+    let name = [
+        "Огонёк",
+        "Сердце",
+        "Испуг",
+        "Взрыв головы",
+        "Разбитое сердце",
+    ][index];
+    let symbol = emoji.chars().next().unwrap();
+    if ui.fonts(|fonts| fonts.has_glyph(&FontId::proportional(16.), symbol)) {
+        format!("{symbol}  {name}")
+    } else {
+        name.into()
+    }
+}
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -61,6 +202,21 @@ fn main() -> eframe::Result {
                 s.text_styles
                     .insert(TextStyle::Button, FontId::proportional(16.));
             });
+            #[cfg(windows)]
+            if let Some(bytes) = std::env::var_os("WINDIR")
+                .and_then(|root| std::fs::read(PathBuf::from(root).join("Fonts/seguiemj.ttf")).ok())
+            {
+                let mut fonts = FontDefinitions::default();
+                fonts
+                    .font_data
+                    .insert("emoji".into(), FontData::from_owned(bytes).into());
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .insert(1, "emoji".into());
+                cc.egui_ctx.set_fonts(fonts);
+            }
             Ok(Box::new(App {
                 dark,
                 accent_blue,
@@ -98,6 +254,13 @@ enum Page {
 }
 #[derive(Default)]
 struct State {
+    bio: String,
+    avatar: Option<TextureHandle>,
+    shared: bool,
+    watched: Option<Id>,
+    contact_profile: Option<(Id, String, Option<TextureHandle>)>,
+    holding: Option<(Id, f64)>,
+    picker: Option<Id>,
     name: String,
     address: String,
     pass: Zeroizing<String>,
@@ -339,7 +502,25 @@ impl App {
         while let Ok(event) = self.client.events.try_recv() {
             let s = &mut self.state;
             match event {
-                Event::Open(card, image) => {
+                Event::Profile(photo) => {
+                    s.avatar =
+                        photo.map(|img| ctx.load_texture("avatar", img, TextureOptions::LINEAR));
+                    s.busy = false;
+                    s.notice = "Профиль сохранён".into();
+                }
+                Event::ContactProfile(id, bio, photo) => {
+                    if s.watched == Some(id) && s.selected == Some(id) {
+                        let avatar = photo.map(|img| {
+                            ctx.load_texture("contact-avatar", img, TextureOptions::LINEAR)
+                        });
+                        s.contact_profile = Some((id, bio, avatar));
+                    }
+                }
+                Event::Open(card, image, bio, photo, shared) => {
+                    s.shared = shared;
+                    s.bio = bio;
+                    s.avatar =
+                        photo.map(|img| ctx.load_texture("avatar", img, TextureOptions::LINEAR));
                     self.create = false;
                     s.me = Some(*card);
                     s.radio = cfg!(target_os = "linux");
@@ -785,6 +966,12 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.label(label("Ваше имя", 14., colors.muted));
                         ui.label(label(me.name(), 24., colors.ink).strong());
+                        pending_command = profile_editor(
+                            ui, &mut s.bio, s.avatar.as_ref(), &mut s.shared,
+                            #[cfg(not(windows))]
+                            &mut s.path,
+                            colors,
+                        );
                         if ui.checkbox(&mut s.large, "Крупный интерфейс").changed() {
                             ui.ctx().set_zoom_factor(if s.large { 1.15 } else { 1.0 });
                         }
@@ -1001,6 +1188,12 @@ impl App {
             Page::Chat | Page::Remove | Page::Details => {
                 let card = s.contacts.iter().find(|c| Some(c.id()) == s.selected);
                 let room = s.selected.and_then(|id| s.rooms.get(&id));
+                let watch = card.map(Card::id);
+                if s.watched != watch {
+                    s.contact_profile = None;
+                    s.watched = watch;
+                    let _ = self.client.commands.send(Command::WatchProfile(watch));
+                }
                 let Some(id) = s.selected.filter(|_| card.is_some() || room.is_some()) else {
                     ui.add_space((ui.available_height() * 0.5 - 130.).max(0.));
                     ui.vertical_centered(|ui| {
@@ -1037,6 +1230,22 @@ impl App {
                 if s.page == Page::Details {
                     ui.heading(name);
                     if let Some(c) = card {
+                        if let Some((peer, bio, avatar)) = &s.contact_profile
+                            && *peer == id
+                        {
+                            if let Some(texture) = avatar {
+                                ui.add(
+                                    Image::new((texture.id(), Vec2::splat(176.))).corner_radius(18),
+                                );
+                            }
+                            if !bio.is_empty() {
+                                ui.label(label("О себе", 14., colors.muted));
+                                ui.add(Label::new(bio).wrap().selectable(true));
+                            } else if avatar.is_none() {
+                                ui.label("Профиль пока недоступен. Данные появятся после обмена, если контакт открыл к ним доступ.");
+                            }
+                            ui.separator();
+                        }
                         ui.label("Отпечаток контакта");
                         ui.monospace(fingerprint(c));
                         if ui.button("Удалить контакт").clicked() {
@@ -1074,12 +1283,51 @@ impl App {
                     }
                     return;
                 }
-                if ui
-                    .button(label(name, 24., colors.accent).strong())
-                    .on_hover_text("Данные чата")
-                    .clicked()
-                {
+                let open = ui
+                    .horizontal(|ui| {
+                        let mut clicked = false;
+                        if card.is_some() {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
+                            let avatar = s
+                                .contact_profile
+                                .as_ref()
+                                .and_then(|(_, _, avatar)| avatar.as_ref());
+                            ui.painter().circle_filled(rect.center(), 22., colors.mint);
+                            if let Some(texture) = avatar {
+                                Image::new((texture.id(), rect.size()))
+                                    .corner_radius(22)
+                                    .paint_at(ui, rect);
+                            } else {
+                                let initial = name
+                                    .trim()
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('?')
+                                    .to_uppercase()
+                                    .to_string();
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    initial,
+                                    FontId::proportional(20.),
+                                    colors.accent,
+                                );
+                            }
+                            clicked = response
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Профиль контакта")
+                                .clicked();
+                        }
+                        ui.button(label(name, 24., colors.accent).strong())
+                            .on_hover_text("Данные чата")
+                            .clicked()
+                            || clicked
+                    })
+                    .inner;
+                if open {
                     s.page = Page::Details;
+                    return;
                 }
                 #[cfg(windows)]
                 if card.is_some() && ui.button("Привязать телефон по QR").clicked()
@@ -1146,7 +1394,7 @@ impl App {
                                     Layout::left_to_right(Align::Min)
                                 },
                                 |ui| {
-                                    Frame::new()
+                                    let bubble = Frame::new()
                                         .corner_radius(14)
                                         .inner_margin(13)
                                         .fill(if m.outgoing {
@@ -1188,6 +1436,22 @@ impl App {
                                                     ));
                                                 }
                                                 ui.add(Label::new(&m.text).wrap().selectable(true));
+                                                if m.counts != [0; 5] {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for (i, &n) in m.counts.iter().enumerate() {
+                                                            if n > 0 {
+                                                                ui.label(label(
+                                                                    format!(
+                                                                        "{} {n}",
+                                                                        reaction_name(ui, i)
+                                                                    ),
+                                                                    14.,
+                                                                    colors.accent,
+                                                                ));
+                                                            }
+                                                        }
+                                                    });
+                                                }
                                                 let t = m.timestamp / 60000;
                                                 ui.label(label(
                                                     format!(
@@ -1205,6 +1469,16 @@ impl App {
                                                 ));
                                             });
                                         });
+                                    if let Some(post) = m.post_id
+                                        && reaction_hold(
+                                            ui.ctx(),
+                                            bubble.response.rect.intersect(ui.clip_rect()),
+                                            post,
+                                            &mut s.holding,
+                                        )
+                                    {
+                                        s.picker = Some(post);
+                                    }
                                 },
                             );
                         }
@@ -1212,6 +1486,40 @@ impl App {
                             ui.label(label("Здесь появятся ваши сообщения.", 16., colors.muted));
                         }
                     });
+                if let Some(post) = s.picker {
+                    let mut open = true;
+                    if let Some(m) = s
+                        .messages
+                        .iter()
+                        .find(|m| m.peer == id && m.post_id == Some(post))
+                    {
+                        Window::new("Реакции · до двух")
+                            .open(&mut open)
+                            .collapsible(false)
+                            .resizable(false)
+                            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                            .show(ui.ctx(), |ui| {
+                                for i in 0..5 {
+                                    let selected = m.mine & (1 << i) != 0;
+                                    let button =
+                                        Button::new(reaction_name(ui, i)).selected(selected);
+                                    if ui
+                                        .add_enabled(selected || m.mine.count_ones() < 2, button)
+                                        .clicked()
+                                    {
+                                        file_action = Some(Command::React(id, post, i));
+                                        s.picker = None;
+                                    }
+                                }
+                                ui.small("Нажмите выбранную реакцию, чтобы снять её.");
+                            });
+                    } else {
+                        open = false;
+                    }
+                    if !open || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        s.picker = None;
+                    }
+                }
                 let draft = s.drafts.entry(id).or_default();
                 let mut send = false;
                 ui.horizontal(|ui| {

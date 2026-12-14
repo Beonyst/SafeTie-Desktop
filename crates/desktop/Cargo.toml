@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+image.workspace = true
 daemon = { path = "../daemon" }
 storage.workspace = true
 crypto.workspace = true
