@@ -1,5 +1,9 @@
 # SafeTie Desktop
 
+[![Latest release](https://img.shields.io/github/v/release/Beonyst/SafeTie-Desktop)](https://github.com/Beonyst/SafeTie-Desktop/releases/latest)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-167D87)
+![Status](https://img.shields.io/badge/status-prototype-B45309)
+
 <a id="russian"></a>
 
 **Русский** · [English](#english)
