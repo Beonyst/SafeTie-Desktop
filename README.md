@@ -8,6 +8,8 @@
 
 **Русский** · [English](#english)
 
+[Участие в проекте](CONTRIBUTING.md#russian) · [Правила общения](CODE_OF_CONDUCT.md#russian) · [Безопасность](SECURITY.md#russian) · [Лицензия MIT](LICENSE.md#russian)
+
 Экспериментальный офлайн-мессенджер на Rust 2024. В сети нет серверов, аккаунтов или IP-транспорта. Linux-демон устанавливает короткие сеансы с известными устройствами. Если Алиса и Вера были представлены друг другу раньше, Борис может доставить сообщение при двух отдельных встречах. Ему нужны собственные контакты с обеими сторонами.
 
 **Статус** — прототип для испытаний. Протокол собственной разработки. До аудита и аппаратных испытаний не используйте его для чувствительной переписки.
@@ -216,6 +218,8 @@ cd "$HOME/.local/share/pqbm"
 ## English
 
 [Русский](#russian) · **English**
+
+[Contributing](CONTRIBUTING.md#english) · [Code of conduct](CODE_OF_CONDUCT.md#english) · [Security](SECURITY.md#english) · [MIT License](LICENSE.md#mit-license)
 
 SafeTie Desktop is an experimental offline messenger built with Rust 2024. The network runs without servers, accounts, or IP transport. The Linux daemon opens short sessions with known devices. If Alice and Vera have already exchanged contact cards, Boris can carry a message between them over two separate encounters. He must have both of them in his contacts.
 
